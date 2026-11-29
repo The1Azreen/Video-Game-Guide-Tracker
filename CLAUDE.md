@@ -52,6 +52,11 @@ rebuild with `cargo build --release` after changes.
   (`--html-to-text` then `--parse-checklist`) and compare counts; it's easy to fix one site and break another.
 - `accounts.rs`: Steam Web API and OpenXBL. Response parsing is unit-tested on sample JSON; the live calls
   need the user's keys. Keys live only in `jagt-data/settings.ron` (gitignored).
+- `checklist::is_page_noise` drops bylines, comment dates and ad slots ("Advertisement. Disable by...").
+- Backlog import: `accounts::steam_owned` (GetOwnedGames) and `xbox_owned` (OpenXBL titles). Games already in
+  the library are matched by app/title id or name (`same_game`) and never added twice.
+- `Library::tidy_backlog` runs every frame: it dates newly Completed games (`finished`, for the stats) and
+  drops finished / dropped / deleted games from `up_next`.
 - Box art comes from Wikipedia's pageimages API with `pilicense=any`, and is only accepted from a page whose
   title matches the game.
 

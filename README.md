@@ -108,6 +108,17 @@ If you paste a link that already has `&t=95s` or `#range=A40` in it, JAGT keeps 
   gone, and gives them an **Archived copy** button (the Wayback Machine).
 - **Tags**: label games ("100%", "co-op") in the Game window; tags filter the games list and Find
   searches them.
+- **Backlog** (header icon):
+  - **Up Next**: the games you mean to play next, in the order you choose (▲ ▼). Add them from the
+    list below it, from a game's **+ Up Next** button, or by right-clicking a game. **Start** sets one
+    to Playing; finished and dropped games leave the queue by themselves.
+  - **Length**: type how long a game takes to beat (from HowLongToBeat, say). The backlog shows the
+    total hours waiting.
+  - **Pick for me**: a random backlog game, filtered by platform, tag and length.
+  - **Stats**: games added and finished each month for the last year, and whether the pile is shrinking.
+  - **Import library**: lists every game on your Steam account (or the games your Xbox account has
+    played). Unplayed ones are ticked to go in as Backlog. Games you already have are skipped, and
+    Steam ones get their app ID and hours played.
 - **Light on your PC**: off-screen checklist items aren't redrawn, and while JAGT isn't the active
   window the stars stop and it redraws about once a second. **Settings ▸ Animated background**
   turns the drifting stars off entirely.

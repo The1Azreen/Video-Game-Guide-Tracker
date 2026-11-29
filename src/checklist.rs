@@ -146,6 +146,10 @@ fn counted(line: &str) -> Option<(String, String)> {
 /// Page furniture that isn't guide content: bylines ("October 10, 2024 by LuckySlime 1 Comment")
 /// and comment timestamps ("June 15, 2024 at 4:57 pm").
 fn is_page_noise(line: &str) -> bool {
+    // ad slots ("Advertisement. Disable by signing up or signing in" on RPG Site / Respec)
+    if line == "Advertisement" || line.starts_with("Advertisement. ") {
+        return true;
+    }
     const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     let Some(rest) = MONTHS.iter().find_map(|m| line.strip_prefix(m).and_then(|r| r.strip_prefix(' '))) else { return false };
     // "10, 2024 by ..." / "15, 2024 at 4:57 pm"

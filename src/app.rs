@@ -291,6 +291,67 @@ pub struct App {
     link_gone: usize,
     /// Scroll the checklist to this item on the next frame: (guide, item).
     scroll_to_item: Option<(u64, usize)>,
+
+    /// The Backlog dashboard is showing, and which tab.
+    backlog_open: bool,
+    backlog_tab: BacklogTab,
+    /// Library import: what the platform returned, with your choices.
+    import: Option<(Source, Vec<ImportRow>)>,
+    import_note: String,
+    import_loading: bool,
+    /// "Pick for me" filters and the pick.
+    pick: PickFilter,
+    picked: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BacklogTab {
+    UpNext,
+    Pick,
+    Stats,
+    Import,
+}
+
+/// A game from your Steam / Xbox library, waiting to be imported.
+struct ImportRow {
+    game: accounts::OwnedGame,
+    take: bool,
+    status: Status,
+}
+
+/// What "Pick for me" chooses from.
+#[derive(Clone, Debug, Default)]
+struct PickFilter {
+    platform: Option<String>,
+    tag: Option<String>,
+    /// At most this many hours (0 = any length).
+    max_hours: f32,
+    /// Include games without a length when a maximum is set.
+    unknown_length: bool,
+    /// Paused games count too.
+    paused: bool,
+}
+
+/// The backlog games that fit the filter, in library order.
+fn pick_candidates(lib: &Library, f: &PickFilter) -> Vec<u64> {
+    lib.backlog(f.paused)
+        .into_iter()
+        .filter(|g| f.platform.as_ref().is_none_or(|p| platform_name(&g.platform).eq_ignore_ascii_case(p)))
+        .filter(|g| f.tag.as_ref().is_none_or(|t| g.tags.contains(t)))
+        .filter(|g| f.max_hours <= 0.0 || g.length_hours.map_or(f.unknown_length, |h| h <= f.max_hours))
+        .map(|g| g.id)
+        .collect()
+}
+
+/// A random-enough number for "Pick for me" (no need for a crate).
+fn random_seed() -> u64 {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7);
+    // xorshift, so consecutive clicks don't land on neighbours
+    let mut x = nanos ^ 0x9E37_79B9_7F4A_7C15;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    x
 }
 
 /// The reader: a guide's text, split into lines, with remembered heights so only what's on
@@ -336,8 +397,15 @@ impl App {
         app
     }
 
-    fn build(ctx: &egui::Context, saved: Saved, lib: Library, lib_path: PathBuf, persist: bool, open_settings: bool) -> Self {
+    fn build(ctx: &egui::Context, saved: Saved, mut lib: Library, lib_path: PathBuf, persist: bool, open_settings: bool) -> Self {
         set_glow(saved.glow);
+        // games completed before finish dates were kept: their last play is the best guess
+        for g in &mut lib.games {
+            if g.status == Status::Completed && g.finished.is_none() {
+                g.finished = Some(g.last_played.unwrap_or(g.added));
+            }
+        }
+        lib.tidy_backlog(model::now());
         let h = hash_lib(&lib);
         let mut app = App {
             lib,
@@ -432,6 +500,13 @@ impl App {
             link_checks: 0,
             link_gone: 0,
             scroll_to_item: None,
+            backlog_open: false,
+            backlog_tab: BacklogTab::UpNext,
+            import: None,
+            import_note: String::new(),
+            import_loading: false,
+            pick: PickFilter { unknown_length: true, ..Default::default() },
+            picked: None,
         };
         // A session left running by a crash: keep it if it's plausible, else drop it.
         let at = model::now();
@@ -683,6 +758,7 @@ impl App {
         self.explorer_open = false;
         self.trophies_open = false;
         self.missables_open = false;
+        self.backlog_open = false;
         if matches!(self.view, ViewMode::Game | ViewMode::Guides | ViewMode::Notes) {
             self.view = ViewMode::All;
         }
@@ -820,6 +896,41 @@ impl App {
                                 Err(e) => self.bulk_error = Some(e),
                             }
                         }
+                    }
+                }
+                Done::Owned { source, result } => {
+                    self.import_loading = false;
+                    match result {
+                        Ok(list) => {
+                            let (mut rows, mut known, mut updated) = (Vec::new(), 0, 0);
+                            for o in list {
+                                match self.lib.games.iter_mut().find(|g| same_game(g, source, &o)) {
+                                    Some(g) => {
+                                        known += 1;
+                                        // Steam games you already have get their app id and hours
+                                        if source == Source::Steam {
+                                            let secs = o.minutes.unwrap_or(0) * 60;
+                                            let mut changed = false;
+                                            if g.steam_app.is_empty() {
+                                                g.steam_app = o.id.clone();
+                                                changed = true;
+                                            }
+                                            if secs > g.play_secs {
+                                                g.play_secs = secs;
+                                                changed = true;
+                                            }
+                                            updated += changed as usize;
+                                        }
+                                    }
+                                    None => rows.push(ImportRow { take: o.unplayed(), status: if o.unplayed() { Status::Backlog } else { Status::Paused }, game: o }),
+                                }
+                            }
+                            let upd = if updated > 0 { format!(", {updated} of those got their Steam hours") } else { String::new() };
+                            self.import_note = format!("{} {} games aren't in JAGT yet ({known} already are{upd}). Unplayed ones are ticked to go in as Backlog.", rows.len(), source.label());
+                            rows.sort_by_key(|r: &ImportRow| r.game.name.to_lowercase());
+                            self.import = Some((source, rows));
+                        }
+                        Err(e) => self.import_note = format!("{}: {e}", source.label()),
                     }
                 }
                 Done::Link { game, guide, dead } => {
@@ -1012,20 +1123,27 @@ impl App {
                 }
             }
             ui.add_space(10.0);
+            // the dashboards: one at a time
+            let mut flip: Option<u8> = None;
             if explorer_icon(ui, self.explorer_open).clicked() {
-                self.explorer_open = !self.explorer_open;
-                self.trophies_open = false;
-                self.missables_open = false;
+                flip = Some(0);
+            }
+            if backlog_icon(ui, self.backlog_open).clicked() {
+                flip = Some(1);
             }
             if trophies_icon(ui, self.trophies_open).clicked() {
-                self.trophies_open = !self.trophies_open;
-                self.explorer_open = false;
-                self.missables_open = false;
+                flip = Some(2);
             }
             if missables_icon(ui, self.missables_open).clicked() {
-                self.missables_open = !self.missables_open;
-                self.explorer_open = false;
-                self.trophies_open = false;
+                flip = Some(3);
+            }
+            if let Some(which) = flip {
+                let flags = [self.explorer_open, self.backlog_open, self.trophies_open, self.missables_open];
+                let on = !flags[which as usize];
+                self.explorer_open = which == 0 && on;
+                self.backlog_open = which == 1 && on;
+                self.trophies_open = which == 2 && on;
+                self.missables_open = which == 3 && on;
             }
             ui.add_space(14.0);
             // one compact dropdown, so the header fits on narrower windows
@@ -1046,6 +1164,7 @@ impl App {
                             self.explorer_open = false;
                             self.trophies_open = false;
                             self.missables_open = false;
+                            self.backlog_open = false;
                         }
                     }
                 })
@@ -1367,6 +1486,8 @@ impl App {
             v
         };
         let new_tag = &mut self.new_tag;
+        let queued = self.lib.up_next.contains(&gid);
+        let mut toggle_queue = false;
         let Some(g) = self.lib.game_mut(gid) else { return };
         ui.horizontal_wrapped(|ui| {
             let at = model::now();
@@ -1422,6 +1543,16 @@ impl App {
                 }
             });
             ui.add_space(8.0);
+            ui.label(RichText::new("Length").color(TEAL));
+            length_field(ui, g);
+            if ui
+                .add(egui::Button::new(if queued { "In Up Next" } else { "+ Up Next" }).selected(queued))
+                .on_hover_text(if queued { "Take it out of Up Next" } else { "Queue it in the Backlog dashboard's Up Next" })
+                .clicked()
+            {
+                toggle_queue = true;
+            }
+            ui.add_space(8.0);
             ui.label(RichText::new("Tags").color(TEAL));
             let mut remove = None;
             for (i, t) in g.tags.iter().enumerate() {
@@ -1457,6 +1588,14 @@ impl App {
         if let Some(i) = delete_run {
             g.runs.remove(i);
         }
+        if toggle_queue {
+            if queued {
+                self.lib.up_next.retain(|x| *x != gid);
+            } else {
+                self.lib.up_next.push(gid);
+            }
+        }
+        let Some(g) = self.lib.game_mut(gid) else { return };
         let mut switched = None;
         if let Some(i) = switch_run {
             g.switch_run(i, model::now());
@@ -2470,6 +2609,15 @@ impl App {
                         g.folder = f;
                     }
                 }
+                GameAct::UpNext(id) => {
+                    if self.lib.up_next.contains(&id) {
+                        self.set_status("Already in Up Next");
+                    } else {
+                        self.lib.up_next.push(id);
+                        let n = self.lib.up_next.len();
+                        self.set_status(format!("Added to Up Next (#{n})"));
+                    }
+                }
             }
         }
     }
@@ -3154,6 +3302,391 @@ impl App {
             self.sync_window = Some(game);
             self.sync_note.clear();
         }
+    }
+
+    /// Backlog dashboard: Up Next, Pick for me, Stats and Import.
+    fn backlog_view(&mut self, ui: &mut Ui) {
+        let backlog = self.lib.backlog(false);
+        let hours: f32 = backlog.iter().filter_map(|g| g.length_hours).sum();
+        let unknown = backlog.iter().filter(|g| g.length_hours.is_none()).count();
+        let mut head = format!("{} games in your backlog", backlog.len());
+        if hours > 0.0 {
+            head.push_str(&format!(" \u{b7} ~{hours:.0} h to beat"));
+            if unknown > 0 {
+                head.push_str(&format!(" ({unknown} without a length)"));
+            }
+        }
+        head.push_str(&format!(" \u{b7} {} up next", self.lib.up_next.len()));
+        ui.label(RichText::new(head).font(bold(18.0)).color(YELLOW));
+        ui.horizontal(|ui| {
+            for (tab, label) in [(BacklogTab::UpNext, "Up Next"), (BacklogTab::Pick, "Pick for me"), (BacklogTab::Stats, "Stats"), (BacklogTab::Import, "Import library")] {
+                if ui.selectable_label(self.backlog_tab == tab, RichText::new(label).font(bold(16.0))).clicked() {
+                    self.backlog_tab = tab;
+                }
+            }
+        });
+        ui.separator();
+        match self.backlog_tab {
+            BacklogTab::UpNext => self.up_next_tab(ui),
+            BacklogTab::Pick => self.pick_tab(ui),
+            BacklogTab::Stats => self.stats_tab(ui),
+            BacklogTab::Import => self.import_tab(ui),
+        }
+    }
+
+    fn up_next_tab(&mut self, ui: &mut Ui) {
+        enum Act {
+            Open(u64),
+            Start(u64),
+            Up(usize),
+            Down(usize),
+            Remove(usize),
+            Add(u64),
+        }
+        let mut act = None;
+        let at = model::now();
+        egui::ScrollArea::vertical().id_salt("up-next").auto_shrink([false, false]).show(ui, |ui| {
+            let ids = self.lib.up_next.clone();
+            if ids.is_empty() {
+                ui.label(RichText::new("Nothing queued yet. Add games from your backlog below, or right-click a game \u{25b8} Add to Up Next.").color(DIM));
+            }
+            let n = ids.len();
+            for (i, id) in ids.iter().enumerate() {
+                let Some(g) = self.lib.game_mut(*id) else { continue };
+                egui::Frame::new().fill(CARD_BG).stroke(Stroke::new(1.0f32, if i == 0 { MAGENTA } else { INDIGO })).corner_radius(3).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{}.", i + 1)).font(bold(18.0)).color(if i == 0 { MAGENTA } else { YELLOW }));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Remove").clicked() {
+                                act = Some(Act::Remove(i));
+                            }
+                            if ui.add_enabled(i + 1 < n, egui::Button::new("\u{25bc}").small()).on_hover_text("Later").clicked() {
+                                act = Some(Act::Down(i));
+                            }
+                            if ui.add_enabled(i > 0, egui::Button::new("\u{25b2}").small()).on_hover_text("Sooner").clicked() {
+                                act = Some(Act::Up(i));
+                            }
+                            if ui.button(RichText::new("\u{25b6} Start").color(GREEN)).on_hover_text("Set it to Playing and open it").clicked() {
+                                act = Some(Act::Start(*id));
+                            }
+                            length_field(ui, g);
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let r = ui.add(egui::Label::new(RichText::new(&g.title).font(bold(17.0)).color(WHITE)).truncate().sense(Sense::click()));
+                                if r.on_hover_text("Open it").clicked() {
+                                    act = Some(Act::Open(g.id));
+                                }
+                                let mut info = vec![g.platform.clone(), g.status.label().to_string()];
+                                if g.played(at) >= 60 {
+                                    info.push(format!("played {}", model::fmt_duration(g.played(at))));
+                                }
+                                ui.label(RichText::new(info.join(" \u{b7} ")).small().color(DIM));
+                            });
+                        });
+                    });
+                });
+                ui.add_space(4.0);
+            }
+            ui.add_space(10.0);
+            ui.label(RichText::new("Your backlog").font(bold(17.0)).color(TEAL));
+            ui.label(RichText::new("Set how long each one takes (e.g. from HowLongToBeat) to see the total and to filter Pick for me.").small().color(DIM));
+            let queued: HashSet<u64> = self.lib.up_next.iter().copied().collect();
+            // fixed order (title), so rows don't move while you edit them
+            let mut rest: Vec<u64> = self.lib.backlog(true).iter().filter(|g| !queued.contains(&g.id)).map(|g| g.id).collect();
+            rest.sort_by_key(|id| self.lib.games.iter().find(|g| g.id == *id).map(|g| g.title.to_lowercase()).unwrap_or_default());
+            for id in rest {
+                let Some(g) = self.lib.game_mut(id) else { continue };
+                ui.horizontal(|ui| {
+                    if ui.small_button("+ Up Next").clicked() {
+                        act = Some(Act::Add(id));
+                    }
+                    length_field(ui, g);
+                    let r = ui.add(egui::Label::new(RichText::new(&g.title).color(WHITE)).truncate().sense(Sense::click()));
+                    if r.on_hover_text("Open it").clicked() {
+                        act = Some(Act::Open(id));
+                    }
+                    ui.label(RichText::new(format!("{} \u{b7} {}", g.platform, g.status.label())).small().color(DIM));
+                });
+            }
+        });
+        match act {
+            Some(Act::Open(id)) => self.go_to(id, None, None, String::new()),
+            Some(Act::Start(id)) => {
+                if let Some(g) = self.lib.game_mut(id) {
+                    g.status = Status::Playing;
+                }
+                self.lib.up_next.retain(|x| *x != id);
+                self.go_to(id, None, None, String::new());
+            }
+            Some(Act::Up(i)) if i > 0 => self.lib.up_next.swap(i, i - 1),
+            Some(Act::Down(i)) if i + 1 < self.lib.up_next.len() => self.lib.up_next.swap(i, i + 1),
+            Some(Act::Remove(i)) if i < self.lib.up_next.len() => {
+                self.lib.up_next.remove(i);
+            }
+            Some(Act::Add(id)) => self.lib.up_next.push(id),
+            _ => {}
+        }
+    }
+
+    fn pick_tab(&mut self, ui: &mut Ui) {
+        let mut platforms: Vec<String> = Vec::new();
+        let mut tags: Vec<String> = Vec::new();
+        for g in self.lib.backlog(true) {
+            let p = platform_name(&g.platform);
+            if !p.is_empty() && !platforms.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                platforms.push(p);
+            }
+            for t in &g.tags {
+                if !tags.contains(t) {
+                    tags.push(t.clone());
+                }
+            }
+        }
+        platforms.sort_by_key(|p| p.to_lowercase());
+        tags.sort_by_key(|t| t.to_lowercase());
+        let f = &mut self.pick;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Platform").color(TEAL));
+            egui::ComboBox::from_id_salt("pick-platform").selected_text(f.platform.clone().unwrap_or("Any".into())).show_ui(ui, |ui| {
+                ui.selectable_value(&mut f.platform, None, "Any");
+                for p in &platforms {
+                    ui.selectable_value(&mut f.platform, Some(p.clone()), p);
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("Tag").color(TEAL));
+            egui::ComboBox::from_id_salt("pick-tag").selected_text(f.tag.as_ref().map(|t| format!("#{t}")).unwrap_or("Any".into())).show_ui(ui, |ui| {
+                ui.selectable_value(&mut f.tag, None, "Any");
+                for t in &tags {
+                    ui.selectable_value(&mut f.tag, Some(t.clone()), format!("#{t}"));
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("At most").color(TEAL));
+            ui.add(egui::DragValue::new(&mut f.max_hours).range(0.0..=300.0).speed(0.5).custom_formatter(|v, _| if v <= 0.0 { "any length".into() } else { format!("{v:.0} h") }));
+            if f.max_hours > 0.0 {
+                ui.checkbox(&mut f.unknown_length, "and games without a length");
+            }
+            ui.checkbox(&mut f.paused, "Paused games too");
+        });
+        let cands = pick_candidates(&self.lib, &self.pick);
+        ui.label(RichText::new(format!("{} games to choose from", cands.len())).color(DIM));
+        ui.add_space(6.0);
+        let label = if self.picked.is_some() { "Pick again" } else { "Pick a game for me" };
+        if ui.add_enabled(!cands.is_empty(), egui::Button::new(RichText::new(label).font(bold(18.0)))).clicked() {
+            let choices: Vec<u64> = if cands.len() > 1 { cands.iter().copied().filter(|c| Some(*c) != self.picked).collect() } else { cands.clone() };
+            self.picked = Some(choices[(random_seed() % choices.len() as u64) as usize]);
+        }
+        let Some(id) = self.picked.filter(|id| self.lib.games.iter().any(|g| g.id == *id)) else { return };
+        self.want_cover(id);
+        let art = self.cover_of(id);
+        let Some(g) = self.lib.games.iter().find(|g| g.id == id) else { return };
+        let (title, platform, status) = (g.title.clone(), g.platform.clone(), g.status);
+        let length = g.length_hours;
+        let mut act = 0;
+        ui.add_space(10.0);
+        egui::Frame::new().fill(CARD_BG).stroke(Stroke::new(2.0f32, MAGENTA)).corner_radius(4).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(75.0, 100.0), Sense::hover());
+                icons::game_case_art(ui.painter(), r, platform_color(&platform), art, None, status.color());
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("How about\u{2026}").color(TEAL));
+                    ui.label(RichText::new(&title).font(bold(24.0)).color(YELLOW));
+                    let mut info = vec![platform.clone()];
+                    if let Some(h) = length {
+                        info.push(format!("about {h:.0} h"));
+                    }
+                    ui.label(RichText::new(info.join(" \u{b7} ")).color(DIM));
+                    ui.horizontal(|ui| {
+                        if ui.button(RichText::new("\u{25b6} Start it").color(GREEN)).clicked() {
+                            act = 1;
+                        }
+                        if ui.button("Add to Up Next").clicked() {
+                            act = 2;
+                        }
+                        if ui.button("Open").clicked() {
+                            act = 3;
+                        }
+                    });
+                });
+            });
+        });
+        match act {
+            1 => {
+                if let Some(g) = self.lib.game_mut(id) {
+                    g.status = Status::Playing;
+                }
+                self.lib.up_next.retain(|x| *x != id);
+                self.picked = None;
+                self.go_to(id, None, None, String::new());
+            }
+            2 => self.apply_game_acts(vec![GameAct::UpNext(id)]),
+            3 => self.go_to(id, None, None, String::new()),
+            _ => {}
+        }
+    }
+
+    fn stats_tab(&mut self, ui: &mut Ui) {
+        let stats = self.lib.month_stats(model::now(), 12);
+        let added: usize = stats.iter().map(|s| s.added).sum();
+        let finished: usize = stats.iter().map(|s| s.finished).sum();
+        let diff = added as i64 - finished as i64;
+        let verdict = match diff {
+            d if d > 0 => format!("the pile grew by {d}"),
+            d if d < 0 => format!("the pile shrank by {}", -d),
+            _ => "the pile held steady".to_string(),
+        };
+        ui.label(RichText::new(format!("Last 12 months: {added} games added, {finished} finished \u{2014} {verdict}.")).font(bold(16.0)).color(WHITE));
+        ui.horizontal(|ui| {
+            tag(ui, "added", TEAL);
+            tag(ui, "finished", GREEN);
+        });
+        ui.add_space(6.0);
+        // a bar chart: two bars a month
+        let h = 200.0f32;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h + 24.0), Sense::hover());
+        let p = ui.painter();
+        let top = stats.iter().map(|s| s.added.max(s.finished)).max().unwrap_or(0).max(1) as f32;
+        let slot = rect.width() / stats.len().max(1) as f32;
+        let bw = (slot * 0.32).min(22.0);
+        let base = rect.top() + h;
+        p.line_segment([Pos2::new(rect.left(), base), Pos2::new(rect.right(), base)], Stroke::new(1.0f32, INDIGO));
+        for (i, s) in stats.iter().enumerate() {
+            let cx = rect.left() + slot * (i as f32 + 0.5);
+            for (j, (v, col)) in [(s.added, TEAL), (s.finished, GREEN)].into_iter().enumerate() {
+                let bh = (v as f32 / top) * (h - 18.0);
+                let x = cx + if j == 0 { -bw - 1.0 } else { 1.0 };
+                let r = Rect::from_min_max(Pos2::new(x, base - bh), Pos2::new(x + bw, base));
+                if v > 0 {
+                    p.rect_filled(r, 1.0, col);
+                    p.text(Pos2::new(r.center().x, r.top() - 2.0), Align2::CENTER_BOTTOM, v.to_string(), pixel(13.0), col);
+                }
+            }
+            let label = s.month.get(5..).map(|m| ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m.parse::<usize>().unwrap_or(1).clamp(1, 12) - 1]).unwrap_or("");
+            p.text(Pos2::new(cx, base + 4.0), Align2::CENTER_TOP, label, pixel(13.0), DIM);
+        }
+        ui.add_space(8.0);
+        let lib = &self.lib;
+        let count = |s: Status| lib.games.iter().filter(|g| g.status == s).count();
+        ui.label(
+            RichText::new(format!(
+                "Right now: {} playing \u{b7} {} paused \u{b7} {} in the backlog \u{b7} {} completed \u{b7} {} dropped",
+                count(Status::Playing),
+                count(Status::Paused),
+                count(Status::Backlog),
+                count(Status::Completed),
+                count(Status::Dropped)
+            ))
+            .color(TEAL),
+        );
+        ui.label(RichText::new("Finish dates are kept from now on; games completed earlier count from when you last played them.").small().color(DIM));
+    }
+
+    fn import_tab(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Bring in every game on your Steam or Xbox account. Games already in JAGT are skipped (Steam ones get their app ID and hours).").color(DIM));
+        ui.horizontal_wrapped(|ui| {
+            let steam_ok = !self.steam_key.trim().is_empty() && !self.steam_id.trim().is_empty();
+            if ui
+                .add_enabled(steam_ok && !self.import_loading, egui::Button::new("Load my Steam library"))
+                .on_disabled_hover_text("Set up Steam in Settings \u{25b8} Accounts first (key + profile, then Check Steam)")
+                .clicked()
+            {
+                self.load_owned(Source::Steam);
+            }
+            let xbox_ok = !self.xbox_key.trim().is_empty();
+            if ui
+                .add_enabled(xbox_ok && !self.import_loading, egui::Button::new("Load my Xbox games"))
+                .on_disabled_hover_text("Add your OpenXBL key in Settings \u{25b8} Accounts first")
+                .clicked()
+            {
+                self.load_owned(Source::Xbox);
+            }
+            if self.import_loading {
+                ui.label(RichText::new("Loading\u{2026}").color(TEAL));
+            }
+        });
+        if !self.import_note.is_empty() {
+            ui.label(RichText::new(&self.import_note).color(YELLOW));
+        }
+        let Some((source, rows)) = &mut self.import else { return };
+        let source = *source;
+        ui.horizontal(|ui| {
+            if ui.small_button("Tick unplayed").clicked() {
+                rows.iter_mut().for_each(|r| r.take = r.game.unplayed());
+            }
+            if ui.small_button("Tick all").clicked() {
+                rows.iter_mut().for_each(|r| r.take = true);
+            }
+            if ui.small_button("Tick none").clicked() {
+                rows.iter_mut().for_each(|r| r.take = false);
+            }
+        });
+        let n = rows.iter().filter(|r| r.take).count();
+        let mut go = false;
+        if ui.add_enabled(n > 0, egui::Button::new(RichText::new(format!("Add {n} games")).font(bold(16.0)))).clicked() {
+            go = true;
+        }
+        let row_h = 26.0;
+        egui::ScrollArea::vertical().id_salt("import-rows").auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
+            for i in range {
+                let r = &mut rows[i];
+                ui.horizontal(|ui| {
+                    ui.set_height(row_h - 4.0);
+                    ui.checkbox(&mut r.take, "");
+                    egui::ComboBox::from_id_salt(("import-status", i)).width(90.0).selected_text(r.status.label()).show_ui(ui, |ui| {
+                        for s in Status::ALL {
+                            ui.selectable_value(&mut r.status, s, s.label());
+                        }
+                    });
+                    let played = match (r.game.minutes, r.game.progress) {
+                        (Some(0), _) => "not played".to_string(),
+                        (Some(m), _) => format!("{} played", model::fmt_duration(m * 60)),
+                        (None, Some(p)) if p > 0.0 => format!("{p:.0}% of achievements"),
+                        _ => "not played".to_string(),
+                    };
+                    ui.label(RichText::new(&r.game.name).color(if r.take { WHITE } else { DIM }));
+                    ui.label(RichText::new(played).small().color(DIM));
+                });
+            }
+        });
+        if go {
+            let added = self.apply_import(source);
+            self.import_note = format!("Added {added} games.");
+            self.set_status(self.import_note.clone());
+        }
+    }
+
+    fn load_owned(&mut self, source: Source) {
+        if !self.online_on {
+            self.import_note = "Turn Online on first.".into();
+            return;
+        }
+        let (key, user) = match source {
+            Source::Steam => (self.steam_key.trim().to_string(), self.steam_id.trim().to_string()),
+            Source::Xbox => (self.xbox_key.trim().to_string(), String::new()),
+        };
+        self.import_loading = true;
+        self.import = None;
+        self.import_note = format!("Asking {}\u{2026}", source.label());
+        self.online.send(Job::Owned { source, key, user });
+    }
+
+    /// Adds the ticked import rows as games. Returns how many.
+    fn apply_import(&mut self, source: Source) -> usize {
+        let Some((_, rows)) = self.import.take() else { return 0 };
+        let at = model::now();
+        let mut added = 0;
+        for r in rows.iter().filter(|r| r.take) {
+            let id = self.lib.new_id();
+            let mut g = Game { id, title: r.game.name.clone(), platform: r.game.platform.clone(), status: r.status, added: at, play_secs: r.game.minutes.unwrap_or(0) * 60, ..Default::default() };
+            match source {
+                Source::Steam => g.steam_app = r.game.id.clone(),
+                Source::Xbox => g.xbox_title = r.game.id.clone(),
+            }
+            self.lib.games.push(g);
+            added += 1;
+        }
+        added
     }
 
     /// Everything that can still be missed, across games: due soon first, then by deadline, then
@@ -4066,7 +4599,7 @@ impl App {
         };
         // a title-bar button clicked this frame: (which window, which button)
         let mut win: Option<(ViewMode, WinButton)> = None;
-        if let Some(gid) = gid.filter(|_| !self.explorer_open && !self.trophies_open && !self.missables_open && view == ViewMode::All) {
+        if let Some(gid) = gid.filter(|_| !self.explorer_open && !self.trophies_open && !self.missables_open && !self.backlog_open && view == ViewMode::All) {
             egui::SidePanel::right("journal").resizable(true).default_width(330.0).width_range(260.0..=520.0).frame(pad).show(ctx, |ui| {
                 contained(ui, |ui| {
                     if let (_, Some(b)) = window_ctl(ui, "Where I Left Off", false, |ui| self.resume_view(ui, gid)) {
@@ -4089,6 +4622,9 @@ impl App {
             }
             _ if self.missables_open => {
                 window(ui, "Missables", |ui| self.missables_view(ui));
+            }
+            _ if self.backlog_open => {
+                window(ui, "Backlog", |ui| self.backlog_view(ui));
             }
             Some(gid) if view != ViewMode::All => {
                 // one window gets all the space
@@ -4177,7 +4713,8 @@ impl App {
         self.note_window(ctx);
         self.settings_window(ctx);
         self.mini_window(ctx);
-        self.autosave(had_input || pumped);
+        let tidied = self.lib.tidy_backlog(model::now());
+        self.autosave(had_input || pumped || tidied);
         self.watch_file(now);
 
         // Redraw at ~15 fps only while the stars are drifting. Otherwise egui redraws on input, and a
@@ -4855,6 +5392,10 @@ fn game_menu(ui: &mut Ui, id: u64, status: Status, folder: Option<Folder>, platf
         acts.push(GameAct::Select(id));
         ui.close_menu();
     }
+    if ui.button("Add to Up Next").on_hover_text("The games you mean to play next (Backlog dashboard)").clicked() {
+        acts.push(GameAct::UpNext(id));
+        ui.close_menu();
+    }
     ui.separator();
     ui.label(RichText::new("Set status").color(TEAL));
     for s in Status::ALL {
@@ -4891,6 +5432,25 @@ fn trophies_icon(ui: &mut Ui, active: bool) -> egui::Response {
     let fg = if active { YELLOW } else if resp.hovered() { TEAL } else { WHITE };
     p.text(rect.center_bottom() - Vec2::new(0.0, 3.0), Align2::CENTER_BOTTOM, "Trophies", pixel(14.0), fg);
     resp.on_hover_text("Every game's trophy and achievement progress in one place")
+}
+
+/// The header's Backlog icon: a pile of game cases.
+fn backlog_icon(ui: &mut Ui, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(66.0, 56.0), Sense::click());
+    let p = ui.painter();
+    if active || resp.hovered() {
+        p.rect_filled(rect, 3.0, if active { INDIGO } else { white_a(10) });
+        p.rect_stroke(rect, 3.0, Stroke::new(1.0f32, if active { YELLOW } else { TEAL }), StrokeKind::Inside);
+    }
+    let base = rect.center_top() + Vec2::new(0.0, 31.0);
+    for (i, col) in [TEAL, MAGENTA, YELLOW].into_iter().enumerate() {
+        let r = Rect::from_center_size(base - Vec2::new(i as f32 * 2.0 - 2.0, i as f32 * 8.0), Vec2::new(30.0, 7.0));
+        p.rect_filled(r, 1.5, col);
+        p.rect_stroke(r, 1.5, Stroke::new(1.0f32, INK), StrokeKind::Inside);
+    }
+    let fg = if active { YELLOW } else if resp.hovered() { TEAL } else { WHITE };
+    p.text(rect.center_bottom() - Vec2::new(0.0, 3.0), Align2::CENTER_BOTTOM, "Backlog", pixel(14.0), fg);
+    resp.on_hover_text("Your backlog: Up Next, Pick for me, stats, and importing your Steam / Xbox library")
 }
 
 /// The header's Missables icon: a warning sign.
@@ -4931,6 +5491,7 @@ enum GameAct {
     Select(u64),
     Status(u64, Status),
     Folder(u64, Option<Folder>),
+    UpNext(u64),
 }
 
 /// The platform as a subfolder name: "ps5" and "PS5 " are the same folder.
@@ -5196,6 +5757,26 @@ fn find_line(lines: &[String], section: &str, text: &str, anchor: &str) -> Optio
         }
     }
     needles.iter().find_map(|n| lower.iter().position(|l| l.contains(n.as_str())))
+}
+
+/// Whether a game in the library is this platform game: same app / title id, or the same name.
+fn same_game(g: &Game, source: Source, o: &accounts::OwnedGame) -> bool {
+    let id = match source {
+        Source::Steam => &g.steam_app,
+        Source::Xbox => &g.xbox_title,
+    };
+    (!id.is_empty() && *id == o.id) || accounts::key(&g.title) == accounts::key(&o.name)
+}
+
+/// "How long to beat" as a small hours box ("? h" until set).
+fn length_field(ui: &mut Ui, g: &mut Game) {
+    let mut h = g.length_hours.unwrap_or(0.0);
+    let r = ui
+        .add(egui::DragValue::new(&mut h).range(0.0..=500.0).speed(0.5).custom_formatter(|v, _| if v <= 0.0 { "? h".into() } else { format!("{v:.0} h") }))
+        .on_hover_text("How long it takes to beat, in hours (drag, or click and type)");
+    if r.changed() {
+        g.length_hours = (h > 0.0).then_some(h);
+    }
 }
 
 /// "2 chests · 1 objective" for the given items.
@@ -6219,6 +6800,101 @@ mod tests {
         assert_eq!(find_line(&lines, "", "Objective 14: Frozen Rail Ride", ""), Some(4));
         assert_eq!(find_line(&lines, "Castle Town", "Achievement: Frozen Rail Ride", ""), Some(4), "the name after a prefix");
         assert_eq!(find_line(&lines, "", "Nowhere", ""), None);
+    }
+
+    /// The sample library plus a few backlog games.
+    fn with_backlog(app: &mut App) {
+        for (id, title, platform, hours, tag) in [(20, "Okami HD", "PS4", Some(35.0), "art"), (21, "Atelier Ayesha DX", "Switch", None, ""), (22, "Short Indie", "PC (Steam)", Some(4.0), "art")] {
+            app.lib.games.push(Game {
+                id,
+                title: title.into(),
+                platform: platform.into(),
+                status: Status::Backlog,
+                length_hours: hours,
+                tags: if tag.is_empty() { vec![] } else { vec![tag.into()] },
+                added: model::now(),
+                ..Default::default()
+            });
+        }
+        app.lib.next_id = 30;
+    }
+
+    #[test]
+    fn up_next_queue_and_backlog_dashboard() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        with_backlog(&mut app);
+        let size = Vec2::new(1500.0, 900.0);
+        app.apply_game_acts(vec![GameAct::UpNext(21), GameAct::UpNext(20), GameAct::UpNext(21)]);
+        assert_eq!(app.lib.up_next, vec![21, 20], "no repeats, in the order added");
+        app.backlog_open = true;
+        for tab in [BacklogTab::UpNext, BacklogTab::Pick, BacklogTab::Stats, BacklogTab::Import] {
+            app.backlog_tab = tab;
+            let text = drawn_text(&mut app, &ctx, size);
+            assert!(text.contains("3 games in your backlog"), "{tab:?}");
+            if tab == BacklogTab::UpNext {
+                assert!(text.contains("~39 h to beat (1 without a length)"));
+                assert!(text.contains("1.") && text.contains("Atelier Ayesha DX"));
+            }
+            if tab == BacklogTab::Stats {
+                assert!(text.contains("games added"));
+            }
+        }
+        // finishing a game takes it out of Up Next and dates it
+        app.lib.game_mut(21).unwrap().status = Status::Completed;
+        run(&mut app, &ctx, size, vec![]);
+        assert_eq!(app.lib.up_next, vec![20]);
+        assert!(app.lib.games.iter().find(|g| g.id == 21).unwrap().finished.is_some());
+    }
+
+    #[test]
+    fn pick_for_me_respects_the_filters() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        with_backlog(&mut app);
+        let mut f = PickFilter { unknown_length: true, ..Default::default() };
+        assert_eq!(pick_candidates(&app.lib, &f), vec![20, 21, 22]);
+        f.max_hours = 10.0;
+        assert_eq!(pick_candidates(&app.lib, &f), vec![21, 22], "unknown lengths count unless excluded");
+        f.unknown_length = false;
+        assert_eq!(pick_candidates(&app.lib, &f), vec![22]);
+        f = PickFilter { tag: Some("art".into()), platform: Some("PS4".into()), ..Default::default() };
+        assert_eq!(pick_candidates(&app.lib, &f), vec![20]);
+        // the pick is one of the candidates, and "Pick again" moves off it
+        app.backlog_open = true;
+        app.backlog_tab = BacklogTab::Pick;
+        app.picked = Some(22);
+        let text = drawn_text(&mut app, &ctx, Vec2::new(1500.0, 900.0));
+        assert!(text.contains("How about") && text.contains("Short Indie"));
+        assert!(text.contains("3 games to choose from"));
+    }
+
+    #[test]
+    fn importing_a_steam_library() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        app.lib.games[0].play_secs = 60;
+        let owned = |id: &str, name: &str, minutes| accounts::OwnedGame { id: id.into(), name: name.into(), minutes: Some(minutes), progress: None, platform: "PC (Steam)".into() };
+        // the sample's KH game is already there: it gets the app id and Steam's hours
+        let kh = app.lib.games[0].title.clone();
+        let list = vec![owned("2552430", &kh, 600), owned("10", "Brand New Game", 0), owned("11", "Played A Bit", 90)];
+        app.online.rx = {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Done::Owned { source: Source::Steam, result: Ok(list) }).unwrap();
+            rx
+        };
+        app.pump(&ctx);
+        let (_, rows) = app.import.as_ref().expect("rows to choose from");
+        assert_eq!(rows.iter().map(|r| (r.game.name.as_str(), r.take, r.status)).collect::<Vec<_>>(), [("Brand New Game", true, Status::Backlog), ("Played A Bit", false, Status::Paused)]);
+        assert_eq!(app.lib.games[0].steam_app, "2552430");
+        assert_eq!(app.lib.games[0].play_secs, 600 * 60);
+        assert!(app.import_note.contains("1 already are"), "{}", app.import_note);
+        app.backlog_open = true;
+        app.backlog_tab = BacklogTab::Import;
+        assert!(drawn_text(&mut app, &ctx, Vec2::new(1500.0, 900.0)).contains("Brand New Game"));
+        assert_eq!(app.apply_import(Source::Steam), 1);
+        let g = app.lib.games.iter().find(|g| g.title == "Brand New Game").unwrap();
+        assert_eq!((g.status, g.steam_app.as_str(), g.platform.as_str()), (Status::Backlog, "10", "PC (Steam)"));
     }
 
     #[test]

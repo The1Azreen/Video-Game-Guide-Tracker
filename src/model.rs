@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use egui::Color32;
 use serde::{Deserialize, Serialize};
 
+use std::collections::HashSet;
+
 use crate::links;
 use crate::theme::*;
 
@@ -435,6 +437,10 @@ pub struct Game {
     pub run_name: String,
     /// Cover the names and details of story items you haven't reached.
     pub spoiler_guard: bool,
+    /// How long it takes to beat, in hours (typed by you; e.g. from HowLongToBeat).
+    pub length_hours: Option<f32>,
+    /// When it was marked Completed (for the backlog stats).
+    pub finished: Option<i64>,
 }
 
 /// A finished (or set aside) playthrough: which items were ticked in each guide.
@@ -668,12 +674,23 @@ pub struct Library {
     pub version: u32,
     pub next_id: u64,
     pub games: Vec<Game>,
+    /// The games you mean to play next, in the order you put them.
+    pub up_next: Vec<u64>,
 }
 
 impl Default for Library {
     fn default() -> Self {
-        Library { version: 1, next_id: 1, games: Vec::new() }
+        Library { version: 1, next_id: 1, games: Vec::new(), up_next: Vec::new() }
     }
+}
+
+/// One month in the backlog stats.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonthStat {
+    /// "2026-11"
+    pub month: String,
+    pub added: usize,
+    pub finished: usize,
 }
 
 impl Library {
@@ -688,6 +705,62 @@ impl Library {
 
     pub fn game_mut(&mut self, id: u64) -> Option<&mut Game> {
         self.games.iter_mut().find(|g| g.id == id)
+    }
+
+    /// Keeps `finished` in step with the status (Completed games get the date they were
+    /// finished, others none) and drops finished / dropped / deleted games from Up Next.
+    /// `at` is "now", used for games that have just been completed. Returns whether anything changed.
+    pub fn tidy_backlog(&mut self, at: i64) -> bool {
+        let mut changed = false;
+        for g in &mut self.games {
+            match (g.status == Status::Completed, g.finished.is_some()) {
+                (true, false) => {
+                    g.finished = Some(at);
+                    changed = true;
+                }
+                (false, true) => {
+                    g.finished = None;
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        let before = self.up_next.len();
+        let games = &self.games;
+        self.up_next.retain(|id| games.iter().any(|g| g.id == *id && !matches!(g.status, Status::Completed | Status::Dropped)));
+        let mut seen = HashSet::new();
+        self.up_next.retain(|id| seen.insert(*id));
+        changed || self.up_next.len() != before
+    }
+
+    /// Games added and finished per month, for the last `months` months up to `at` (oldest first).
+    pub fn month_stats(&self, at: i64, months: usize) -> Vec<MonthStat> {
+        use chrono::{Datelike, TimeZone};
+        let key = |ts: i64| chrono::Local.timestamp_opt(ts, 0).single().map(|t| format!("{:04}-{:02}", t.year(), t.month()));
+        let Some(now) = chrono::Local.timestamp_opt(at, 0).single() else { return Vec::new() };
+        let (mut y, mut m) = (now.year(), now.month() as i32);
+        let mut keys = Vec::new();
+        for _ in 0..months {
+            keys.push(format!("{y:04}-{m:02}"));
+            m -= 1;
+            if m == 0 {
+                m = 12;
+                y -= 1;
+            }
+        }
+        keys.reverse();
+        keys.into_iter()
+            .map(|k| MonthStat {
+                added: self.games.iter().filter(|g| g.added > 0 && key(g.added).as_deref() == Some(k.as_str())).count(),
+                finished: self.games.iter().filter(|g| g.finished.and_then(key).as_deref() == Some(k.as_str())).count(),
+                month: k,
+            })
+            .collect()
+    }
+
+    /// The backlog: games marked Backlog (with Paused ones too when `paused`).
+    pub fn backlog(&self, paused: bool) -> Vec<&Game> {
+        self.games.iter().filter(|g| g.status == Status::Backlog || (paused && g.status == Status::Paused)).collect()
     }
 
     /// Adds every game from `other` with fresh ids. Returns how many were added.
@@ -999,6 +1072,26 @@ mod tests {
         assert_eq!(fmt_duration(4980), "1 h 23 min");
         assert_eq!(fmt_duration(30), "under a minute");
         assert_eq!(fmt_clock(3723), "1:02:03");
+    }
+
+    #[test]
+    fn backlog_tidying_and_stats() {
+        use chrono::TimeZone;
+        let ts = |y: i32, m: u32| chrono::Local.with_ymd_and_hms(y, m, 10, 12, 0, 0).unwrap().timestamp();
+        let mut lib = Library::default();
+        lib.games.push(Game { id: 1, status: Status::Completed, added: ts(2026, 9), last_played: Some(ts(2026, 10)), ..Default::default() });
+        lib.games.push(Game { id: 2, status: Status::Backlog, added: ts(2026, 11), ..Default::default() });
+        lib.games.push(Game { id: 3, status: Status::Backlog, added: ts(2026, 11), finished: Some(ts(2026, 5)), ..Default::default() });
+        lib.up_next = vec![2, 1, 9, 2];
+        assert!(lib.tidy_backlog(ts(2026, 11)));
+        assert_eq!(lib.games[0].finished, Some(ts(2026, 11)), "just completed: finished now");
+        assert_eq!(lib.games[2].finished, None, "not completed any more");
+        assert_eq!(lib.up_next, vec![2], "completed, unknown and repeated games leave Up Next");
+        assert!(!lib.tidy_backlog(ts(2026, 11)), "nothing more to do");
+        let stats = lib.month_stats(ts(2026, 11), 3);
+        assert_eq!(stats.iter().map(|s| s.month.as_str()).collect::<Vec<_>>(), ["2026-09", "2026-10", "2026-11"]);
+        assert_eq!((stats[0].added, stats[2].added, stats[2].finished), (1, 2, 1));
+        assert_eq!(lib.backlog(false).len(), 2);
     }
 
     #[test]

@@ -24,6 +24,8 @@ pub enum Job {
     Sync { game: u64, source: Source, key: String, user: String, id: String },
     /// Is this guide's page still there?
     CheckLink { game: u64, guide: u64, url: String },
+    /// Every game on your Steam / Xbox account, for the backlog import.
+    Owned { source: Source, key: String, user: String },
 }
 
 pub enum Done {
@@ -37,6 +39,7 @@ pub enum Done {
     Achievements { game: u64, source: Source, result: Result<Vec<Achievement>, String> },
     /// Some(true) = gone, Some(false) = fine, None = couldn't tell (blocked, timed out...).
     Link { game: u64, guide: u64, dead: Option<bool> },
+    Owned { source: Source, result: Result<Vec<accounts::OwnedGame>, String> },
 }
 
 pub struct Online {
@@ -89,6 +92,13 @@ impl Online {
                         },
                     },
                     Job::CheckLink { game, guide, url } => Done::Link { game, guide, dead: check_link(&agent, &url) },
+                    Job::Owned { source, key, user } => Done::Owned {
+                        source,
+                        result: match source {
+                            Source::Steam => accounts::steam_owned(&agent, &key, &user),
+                            Source::Xbox => accounts::xbox_owned(&agent, &key),
+                        },
+                    },
                 };
                 if done.send(result).is_err() {
                     break;

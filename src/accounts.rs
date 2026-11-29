@@ -33,6 +33,26 @@ pub struct Achievement {
     pub id: String,
 }
 
+/// A game in your Steam or Xbox library, for importing into the backlog.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnedGame {
+    /// Steam app id / Xbox title id.
+    pub id: String,
+    pub name: String,
+    /// Steam: minutes played. Xbox doesn't say (None).
+    pub minutes: Option<u64>,
+    /// Xbox: share of achievements earned, as a sign of whether you've played it.
+    pub progress: Option<f32>,
+    pub platform: String,
+}
+
+impl OwnedGame {
+    /// Never started (as far as the platform can tell).
+    pub fn unplayed(&self) -> bool {
+        self.minutes.map_or(self.progress.unwrap_or(0.0) <= 0.0, |m| m == 0)
+    }
+}
+
 /// For matching names across sites: lower case, letters and digits only.
 pub fn key(s: &str) -> String {
     let lowered: String = s.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
@@ -158,6 +178,80 @@ fn apply_percentages(list: &mut [Achievement], v: &Value) {
             a.rarity = Some(pct as f32);
         }
     }
+}
+
+/// Every game on a Steam account (needs the profile's Game details to be public).
+pub fn steam_owned(agent: &ureq::Agent, api_key: &str, steam_id: &str) -> Result<Vec<OwnedGame>, String> {
+    let url = format!(
+        "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?key={}&steamid={}&include_appinfo=1&include_played_free_games=1&format=json",
+        enc(api_key),
+        enc(steam_id)
+    );
+    let v = get_json(agent, &url, None).map_err(steam_error)?;
+    let list = parse_owned_steam(&v);
+    if list.is_empty() {
+        Err("Steam returned no games. Check your profile's Game details are set to Public.".into())
+    } else {
+        Ok(list)
+    }
+}
+
+fn parse_owned_steam(v: &Value) -> Vec<OwnedGame> {
+    v["response"]["games"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|g| {
+                    Some(OwnedGame {
+                        id: g["appid"].as_u64()?.to_string(),
+                        name: g["name"].as_str()?.to_string(),
+                        minutes: Some(g["playtime_forever"].as_u64().unwrap_or(0)),
+                        progress: None,
+                        platform: "PC (Steam)".into(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every game your Xbox account has played (OpenXBL lists titles with achievement progress).
+pub fn xbox_owned(agent: &ureq::Agent, api_key: &str) -> Result<Vec<OwnedGame>, String> {
+    let v = xbl(agent, api_key, "/achievements")?;
+    let list = parse_owned_xbox(&v);
+    if list.is_empty() {
+        Err("OpenXBL returned no games for your account.".into())
+    } else {
+        Ok(list)
+    }
+}
+
+fn parse_owned_xbox(v: &Value) -> Vec<OwnedGame> {
+    v["titles"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| {
+                    let id = t["titleId"].as_str().map(str::to_string).or(t["titleId"].as_u64().map(|n| n.to_string()))?;
+                    let devices: Vec<&str> = t["devices"].as_array().map(|d| d.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+                    let platform = if devices.iter().any(|d| d.starts_with("Xbox")) {
+                        "Xbox"
+                    } else if devices.contains(&"PC") {
+                        "PC (Xbox)"
+                    } else {
+                        "Xbox"
+                    };
+                    Some(OwnedGame {
+                        id,
+                        name: t["name"].as_str()?.to_string(),
+                        minutes: None,
+                        progress: t["achievement"]["progressPercentage"].as_f64().map(|p| p as f32),
+                        platform: platform.into(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn steam_error(e: ureq::Error) -> String {
@@ -289,6 +383,25 @@ mod tests {
         assert!(a[0].achieved && !a[1].achieved);
         assert_eq!(a[1].description, "Read every book.");
         assert_eq!((a[0].rarity, a[1].rarity), (Some(4.5), None));
+    }
+
+    #[test]
+    fn owned_games() {
+        let steam = json!({"response": {"game_count": 2, "games": [
+            {"appid": 2050650, "name": "Slay the Princess", "playtime_forever": 754},
+            {"appid": 10, "name": "Counter-Strike", "playtime_forever": 0}
+        ]}});
+        let s = parse_owned_steam(&steam);
+        assert_eq!(s.len(), 2);
+        assert_eq!((s[0].id.as_str(), s[0].minutes, s[0].unplayed()), ("2050650", Some(754), false));
+        assert!(s[1].unplayed());
+        let xbox = json!({"titles": [
+            {"titleId": "1234", "name": "Starfield", "devices": ["XboxSeries", "PC"], "achievement": {"progressPercentage": 0}},
+            {"titleId": 77, "name": "Halo", "devices": ["PC"], "achievement": {"progressPercentage": 35.0}}
+        ]});
+        let x = parse_owned_xbox(&xbox);
+        assert_eq!((x[0].platform.as_str(), x[0].unplayed()), ("Xbox", true));
+        assert_eq!((x[1].id.as_str(), x[1].platform.as_str(), x[1].unplayed()), ("77", "PC (Xbox)", false));
     }
 
     #[test]
