@@ -28,6 +28,9 @@ Rust + egui 0.31 desktop app. UI in `src/app.rs`, data model in `src/model.rs`, 
 - The reader (`reader_view`) lays out only the lines on screen, using estimated heights corrected as
   lines are drawn. `find_line` matches items to lines (normalised quotes/spaces, area heading first);
   check it on real pages with `JAGT_PAGE="a.txt;b.txt" cargo test reader_finds_items -- --ignored --nocapture`.
+- The Backlog Games tab (`games_tab`) caches its rows (`backlog_rows`) keyed by the filters, so a list
+  sorted by length doesn't reorder while you edit a length; Refresh bumps `backlog_epoch`. Table and covers
+  draw only the lines on screen. `cargo test --release bench_backlog -- --ignored --nocapture` times 1000 games.
 - Benchmark on a copy of a real library:
   `JAGT_BENCH_LIB=path/to/copy.json cargo test --release bench_frames -- --ignored --nocapture`
 

@@ -441,6 +441,13 @@ pub struct Game {
     pub length_hours: Option<f32>,
     /// When it was marked Completed (for the backlog stats).
     pub finished: Option<i64>,
+    /// How much you want to play it: 0 none, 1 low, 2 medium, 3 high.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub priority: u8,
+}
+
+fn is_zero(n: &u8) -> bool {
+    *n == 0
 }
 
 /// A finished (or set aside) playthrough: which items were ticked in each guide.

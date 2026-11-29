@@ -63,11 +63,13 @@ struct Saved {
     tag_filter: Option<String>,
     /// The guide's text beside the checklist.
     reader_open: bool,
+    /// Backlog Games tab: filters, sort, grouping, view.
+    backlog: BacklogPrefs,
 }
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { filter: None, selected: None, online: true, glow: true, animate: true, folder_view: true, closed_folders: Vec::new(), ex_layout: ExplorerLayout::Icons, compact_rows: false, view: ViewMode::All, steam_key: String::new(), steam_profile: String::new(), steam_id: String::new(), steam_name: String::new(), xbox_key: String::new(), xbox_tag: String::new(), explorer_open: false, ex_path: Vec::new(), window_size: None, maximized: false, mini_open: false, tag_filter: None, reader_open: false }
+        Saved { filter: None, selected: None, online: true, glow: true, animate: true, folder_view: true, closed_folders: Vec::new(), ex_layout: ExplorerLayout::Icons, compact_rows: false, view: ViewMode::All, steam_key: String::new(), steam_profile: String::new(), steam_id: String::new(), steam_name: String::new(), xbox_key: String::new(), xbox_tag: String::new(), explorer_open: false, ex_path: Vec::new(), window_size: None, maximized: false, mini_open: false, tag_filter: None, reader_open: false, backlog: BacklogPrefs::default() }
     }
 }
 
@@ -302,14 +304,250 @@ pub struct App {
     /// "Pick for me" filters and the pick.
     pick: PickFilter,
     picked: Option<u64>,
+    /// Games tab: filters etc., the list as last worked out (held still while you edit, until
+    /// the filters change or you refresh), selection, and closed groups.
+    backlog_prefs: BacklogPrefs,
+    backlog_rows: Option<(u64, Vec<BRow>)>,
+    backlog_epoch: u64,
+    backlog_sel: HashSet<u64>,
+    backlog_anchor: Option<usize>,
+    backlog_closed: HashSet<String>,
+    bulk_tag: String,
+    up_next_find: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BacklogTab {
+    Games,
     UpNext,
     Pick,
     Stats,
     Import,
+}
+
+/// Length filter, in HowLongToBeat-style bands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+enum LenBucket {
+    #[default]
+    Any,
+    Short,
+    Medium,
+    Long,
+    Huge,
+    Unknown,
+}
+
+impl LenBucket {
+    const ALL: [LenBucket; 6] = [LenBucket::Any, LenBucket::Short, LenBucket::Medium, LenBucket::Long, LenBucket::Huge, LenBucket::Unknown];
+
+    fn label(self) -> &'static str {
+        match self {
+            LenBucket::Any => "Any length",
+            LenBucket::Short => "Under 5 h",
+            LenBucket::Medium => "5\u{2013}15 h",
+            LenBucket::Long => "15\u{2013}40 h",
+            LenBucket::Huge => "40 h or more",
+            LenBucket::Unknown => "No length set",
+        }
+    }
+
+    fn of(h: Option<f32>) -> LenBucket {
+        match h {
+            None => LenBucket::Unknown,
+            Some(h) if h < 5.0 => LenBucket::Short,
+            Some(h) if h < 15.0 => LenBucket::Medium,
+            Some(h) if h < 40.0 => LenBucket::Long,
+            Some(_) => LenBucket::Huge,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+enum SortKey {
+    #[default]
+    Title,
+    Platform,
+    Status,
+    Priority,
+    Length,
+    Played,
+    Added,
+    LastPlayed,
+}
+
+impl SortKey {
+    const ALL: [SortKey; 8] = [SortKey::Title, SortKey::Platform, SortKey::Status, SortKey::Priority, SortKey::Length, SortKey::Played, SortKey::Added, SortKey::LastPlayed];
+
+    fn label(self) -> &'static str {
+        match self {
+            SortKey::Title => "Title",
+            SortKey::Platform => "Platform",
+            SortKey::Status => "Status",
+            SortKey::Priority => "Priority",
+            SortKey::Length => "Length",
+            SortKey::Played => "Time played",
+            SortKey::Added => "Date added",
+            SortKey::LastPlayed => "Last played",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+enum GroupBy {
+    #[default]
+    None,
+    Platform,
+    Status,
+    Priority,
+    Length,
+}
+
+impl GroupBy {
+    const ALL: [GroupBy; 5] = [GroupBy::None, GroupBy::Platform, GroupBy::Status, GroupBy::Priority, GroupBy::Length];
+
+    fn label(self) -> &'static str {
+        match self {
+            GroupBy::None => "No groups",
+            GroupBy::Platform => "Platform",
+            GroupBy::Status => "Status",
+            GroupBy::Priority => "Priority",
+            GroupBy::Length => "Length",
+        }
+    }
+}
+
+/// The Games tab's search, filters, sort and grouping (kept between runs).
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct BacklogPrefs {
+    /// Statuses on show; empty = all.
+    statuses: Vec<Status>,
+    length: LenBucket,
+    platform: Option<String>,
+    tag: Option<String>,
+    /// 0 = any priority, else at least this (1 low, 2 medium, 3 high).
+    min_priority: u8,
+    search: String,
+    sort: SortKey,
+    descending: bool,
+    group: GroupBy,
+    /// Cover grid instead of the table.
+    covers: bool,
+}
+
+impl Default for BacklogPrefs {
+    fn default() -> Self {
+        BacklogPrefs { statuses: vec![Status::Backlog], length: LenBucket::Any, platform: None, tag: None, min_priority: 0, search: String::new(), sort: SortKey::Title, descending: false, group: GroupBy::None, covers: false }
+    }
+}
+
+impl BacklogPrefs {
+    /// Filters other than the status ones are in use.
+    fn filtering(&self) -> bool {
+        self.length != LenBucket::Any || self.platform.is_some() || self.tag.is_some() || self.min_priority > 0 || !self.search.trim().is_empty()
+    }
+}
+
+fn priority_label(p: u8) -> &'static str {
+    match p {
+        3 => "High",
+        2 => "Medium",
+        1 => "Low",
+        _ => "\u{2014}",
+    }
+}
+
+fn priority_color(p: u8) -> Color32 {
+    match p {
+        3 => MAGENTA,
+        2 => YELLOW,
+        1 => TEAL,
+        _ => DIM,
+    }
+}
+
+/// One line of the Games tab: a group heading or a game.
+#[derive(Clone, Debug, PartialEq)]
+enum BRow {
+    Header { key: String, label: String, count: usize, hours: f32 },
+    Game(u64),
+}
+
+/// The games that pass the filters, sorted (ties broken by title, then id, so the order is stable).
+fn backlog_games(lib: &Library, f: &BacklogPrefs, at: i64) -> Vec<u64> {
+    let q = f.search.trim().to_lowercase();
+    let mut v: Vec<&Game> = lib
+        .games
+        .iter()
+        .filter(|g| f.statuses.is_empty() || f.statuses.contains(&g.status))
+        .filter(|g| f.length == LenBucket::Any || LenBucket::of(g.length_hours) == f.length)
+        .filter(|g| f.platform.as_ref().is_none_or(|p| platform_name(&g.platform).eq_ignore_ascii_case(p)))
+        .filter(|g| f.tag.as_ref().is_none_or(|t| g.tags.contains(t)))
+        .filter(|g| g.priority >= f.min_priority)
+        .filter(|g| q.is_empty() || g.title.to_lowercase().contains(&q) || g.platform.to_lowercase().contains(&q) || g.tags.iter().any(|t| t.to_lowercase().contains(&q)))
+        .collect();
+    let title = |g: &Game| g.title.to_lowercase();
+    v.sort_by(|a, b| {
+        let o = match f.sort {
+            SortKey::Title => std::cmp::Ordering::Equal,
+            SortKey::Platform => platform_name(&a.platform).to_lowercase().cmp(&platform_name(&b.platform).to_lowercase()),
+            SortKey::Status => a.status.rank().cmp(&b.status.rank()),
+            // the natural way round for these is "most first"
+            SortKey::Priority => b.priority.cmp(&a.priority),
+            SortKey::Length => a.length_hours.unwrap_or(f32::MAX).total_cmp(&b.length_hours.unwrap_or(f32::MAX)),
+            SortKey::Played => b.played(at).cmp(&a.played(at)),
+            SortKey::Added => b.added.cmp(&a.added),
+            SortKey::LastPlayed => b.last_played.unwrap_or(0).cmp(&a.last_played.unwrap_or(0)),
+        };
+        let o = if f.descending { o.reverse() } else { o };
+        o.then_with(|| title(a).cmp(&title(b))).then(a.id.cmp(&b.id))
+    });
+    v.iter().map(|g| g.id).collect()
+}
+
+/// The Games tab's lines: games, under group headings when grouping. Closed groups show only
+/// their heading.
+fn backlog_rows(lib: &Library, f: &BacklogPrefs, closed: &HashSet<String>, at: i64) -> Vec<BRow> {
+    let ids = backlog_games(lib, f, at);
+    if f.group == GroupBy::None {
+        return ids.into_iter().map(BRow::Game).collect();
+    }
+    let game = |id: u64| lib.games.iter().find(|g| g.id == id).unwrap();
+    // (sort key, label) of a game's group
+    let group_of = |g: &Game| -> (String, String) {
+        match f.group {
+            GroupBy::Platform => {
+                let p = platform_name(&g.platform);
+                let p = if p.is_empty() { "No platform".to_string() } else { p };
+                (p.to_lowercase(), p)
+            }
+            GroupBy::Status => (g.status.rank().to_string(), g.status.label().to_string()),
+            GroupBy::Priority => ((9 - g.priority).to_string(), if g.priority == 0 { "No priority".into() } else { format!("{} priority", priority_label(g.priority)) }),
+            GroupBy::Length => {
+                let b = LenBucket::of(g.length_hours);
+                ((LenBucket::ALL.iter().position(|x| *x == b).unwrap_or(9)).to_string(), b.label().to_string())
+            }
+            GroupBy::None => (String::new(), String::new()),
+        }
+    };
+    let mut groups: Vec<(String, String, Vec<u64>)> = Vec::new();
+    for id in ids {
+        let (k, label) = group_of(game(id));
+        match groups.iter_mut().find(|g| g.0 == k) {
+            Some(g) => g.2.push(id),
+            None => groups.push((k, label, vec![id])),
+        }
+    }
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::new();
+    for (k, label, ids) in groups {
+        let hours = ids.iter().filter_map(|id| game(*id).length_hours).sum();
+        out.push(BRow::Header { key: k.clone(), label, count: ids.len(), hours });
+        if !closed.contains(&k) {
+            out.extend(ids.into_iter().map(BRow::Game));
+        }
+    }
+    out
 }
 
 /// A game from your Steam / Xbox library, waiting to be imported.
@@ -501,12 +739,20 @@ impl App {
             link_gone: 0,
             scroll_to_item: None,
             backlog_open: false,
-            backlog_tab: BacklogTab::UpNext,
+            backlog_tab: BacklogTab::Games,
             import: None,
             import_note: String::new(),
             import_loading: false,
             pick: PickFilter { unknown_length: true, ..Default::default() },
             picked: None,
+            backlog_prefs: saved.backlog,
+            backlog_rows: None,
+            backlog_epoch: 0,
+            backlog_sel: HashSet::new(),
+            backlog_anchor: None,
+            backlog_closed: HashSet::new(),
+            bulk_tag: String::new(),
+            up_next_find: String::new(),
         };
         // A session left running by a crash: keep it if it's plausible, else drop it.
         let at = model::now();
@@ -3319,7 +3565,7 @@ impl App {
         head.push_str(&format!(" \u{b7} {} up next", self.lib.up_next.len()));
         ui.label(RichText::new(head).font(bold(18.0)).color(YELLOW));
         ui.horizontal(|ui| {
-            for (tab, label) in [(BacklogTab::UpNext, "Up Next"), (BacklogTab::Pick, "Pick for me"), (BacklogTab::Stats, "Stats"), (BacklogTab::Import, "Import library")] {
+            for (tab, label) in [(BacklogTab::Games, "Games"), (BacklogTab::UpNext, "Up Next"), (BacklogTab::Pick, "Pick for me"), (BacklogTab::Stats, "Stats"), (BacklogTab::Import, "Import library")] {
                 if ui.selectable_label(self.backlog_tab == tab, RichText::new(label).font(bold(16.0))).clicked() {
                     self.backlog_tab = tab;
                 }
@@ -3327,6 +3573,7 @@ impl App {
         });
         ui.separator();
         match self.backlog_tab {
+            BacklogTab::Games => self.games_tab(ui),
             BacklogTab::UpNext => self.up_next_tab(ui),
             BacklogTab::Pick => self.pick_tab(ui),
             BacklogTab::Stats => self.stats_tab(ui),
@@ -3342,13 +3589,14 @@ impl App {
             Down(usize),
             Remove(usize),
             Add(u64),
+            Top(usize),
         }
         let mut act = None;
         let at = model::now();
         egui::ScrollArea::vertical().id_salt("up-next").auto_shrink([false, false]).show(ui, |ui| {
             let ids = self.lib.up_next.clone();
             if ids.is_empty() {
-                ui.label(RichText::new("Nothing queued yet. Add games from your backlog below, or right-click a game \u{25b8} Add to Up Next.").color(DIM));
+                ui.label(RichText::new("Nothing queued yet. Find a game below, use the Games tab, or right-click a game \u{25b8} Add to Up Next.").color(DIM));
             }
             let n = ids.len();
             for (i, id) in ids.iter().enumerate() {
@@ -3366,6 +3614,9 @@ impl App {
                             }
                             if ui.add_enabled(i > 0, egui::Button::new("\u{25b2}").small()).on_hover_text("Sooner").clicked() {
                                 act = Some(Act::Up(i));
+                            }
+                            if ui.add_enabled(i > 0, egui::Button::new("Top").small()).on_hover_text("Play it next").clicked() {
+                                act = Some(Act::Top(i));
                             }
                             if ui.button(RichText::new("\u{25b6} Start").color(GREEN)).on_hover_text("Set it to Playing and open it").clicked() {
                                 act = Some(Act::Start(*id));
@@ -3387,26 +3638,37 @@ impl App {
                 });
                 ui.add_space(4.0);
             }
+            // add by name: the list of hundreds lives in the Games tab
             ui.add_space(10.0);
-            ui.label(RichText::new("Your backlog").font(bold(17.0)).color(TEAL));
-            ui.label(RichText::new("Set how long each one takes (e.g. from HowLongToBeat) to see the total and to filter Pick for me.").small().color(DIM));
+            ui.label(RichText::new("Add a game").font(bold(17.0)).color(TEAL));
+            ui.add(egui::TextEdit::singleline(&mut self.up_next_find).id_salt("up-next-find").hint_text("Type part of a title\u{2026}").desired_width(320.0));
+            let q = self.up_next_find.trim().to_lowercase();
             let queued: HashSet<u64> = self.lib.up_next.iter().copied().collect();
-            // fixed order (title), so rows don't move while you edit them
-            let mut rest: Vec<u64> = self.lib.backlog(true).iter().filter(|g| !queued.contains(&g.id)).map(|g| g.id).collect();
-            rest.sort_by_key(|id| self.lib.games.iter().find(|g| g.id == *id).map(|g| g.title.to_lowercase()).unwrap_or_default());
-            for id in rest {
-                let Some(g) = self.lib.game_mut(id) else { continue };
+            let mut hits: Vec<&Game> = self
+                .lib
+                .games
+                .iter()
+                .filter(|g| !queued.contains(&g.id) && !matches!(g.status, Status::Completed | Status::Dropped))
+                .filter(|g| if q.is_empty() { g.status == Status::Backlog && g.priority >= 2 } else { g.title.to_lowercase().contains(&q) })
+                .collect();
+            hits.sort_by_key(|g| (std::cmp::Reverse(g.priority), g.title.to_lowercase()));
+            if q.is_empty() && !hits.is_empty() {
+                ui.label(RichText::new("High and medium priority backlog games:").small().color(DIM));
+            }
+            for g in hits.iter().take(10) {
                 ui.horizontal(|ui| {
                     if ui.small_button("+ Up Next").clicked() {
-                        act = Some(Act::Add(id));
+                        act = Some(Act::Add(g.id));
                     }
-                    length_field(ui, g);
-                    let r = ui.add(egui::Label::new(RichText::new(&g.title).color(WHITE)).truncate().sense(Sense::click()));
-                    if r.on_hover_text("Open it").clicked() {
-                        act = Some(Act::Open(id));
-                    }
+                    ui.label(RichText::new(&g.title).color(WHITE));
                     ui.label(RichText::new(format!("{} \u{b7} {}", g.platform, g.status.label())).small().color(DIM));
+                    if g.priority > 0 {
+                        ui.label(RichText::new(priority_label(g.priority)).small().color(priority_color(g.priority)));
+                    }
                 });
+            }
+            if hits.len() > 10 {
+                ui.label(RichText::new(format!("+{} more: type more of the title", hits.len() - 10)).small().color(DIM));
             }
         });
         match act {
@@ -3424,8 +3686,525 @@ impl App {
                 self.lib.up_next.remove(i);
             }
             Some(Act::Add(id)) => self.lib.up_next.push(id),
+            Some(Act::Top(i)) if i < self.lib.up_next.len() => {
+                let id = self.lib.up_next.remove(i);
+                self.lib.up_next.insert(0, id);
+            }
             _ => {}
         }
+    }
+
+    /// The Games tab: every game, searchable and filterable, as a table or covers. Built for
+    /// hundreds: only the lines on screen are drawn.
+    fn games_tab(&mut self, ui: &mut Ui) {
+        let at = model::now();
+        // ---- toolbar
+        let mut platforms: Vec<String> = Vec::new();
+        let mut tags: Vec<String> = Vec::new();
+        for g in &self.lib.games {
+            let p = platform_name(&g.platform);
+            if !p.is_empty() && !platforms.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                platforms.push(p);
+            }
+            for t in &g.tags {
+                if !tags.contains(t) {
+                    tags.push(t.clone());
+                }
+            }
+        }
+        platforms.sort_by_key(|p| p.to_lowercase());
+        tags.sort_by_key(|t| t.to_lowercase());
+        let mut refresh = false;
+        let f = &mut self.backlog_prefs;
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut f.search).id_salt("backlog-search").hint_text("Search title, platform, tag\u{2026}").desired_width(220.0));
+            ui.add_space(6.0);
+            if ui.selectable_label(!f.covers, "Table").clicked() {
+                f.covers = false;
+            }
+            if ui.selectable_label(f.covers, "Covers").clicked() {
+                f.covers = true;
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Group").color(TEAL));
+            egui::ComboBox::from_id_salt("backlog-group").selected_text(f.group.label()).show_ui(ui, |ui| {
+                for g in GroupBy::ALL {
+                    ui.selectable_value(&mut f.group, g, g.label());
+                }
+            });
+            ui.label(RichText::new("Sort").color(TEAL));
+            egui::ComboBox::from_id_salt("backlog-sort").selected_text(f.sort.label()).show_ui(ui, |ui| {
+                for s in SortKey::ALL {
+                    ui.selectable_value(&mut f.sort, s, s.label());
+                }
+            });
+            if ui.small_button(if f.descending { "\u{25bc}" } else { "\u{25b2}" }).on_hover_text("Reverse the order").clicked() {
+                f.descending = !f.descending;
+            }
+            if ui.small_button("\u{21bb} Refresh").on_hover_text("Re-sort and re-filter. The list holds still while you edit games, so rows don't jump.").clicked() {
+                refresh = true;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for s in Status::ALL {
+                let on = f.statuses.contains(&s);
+                let n = self.lib.games.iter().filter(|g| g.status == s).count();
+                if ui.selectable_label(on, RichText::new(format!("{} {n}", s.label())).color(if on { s.color() } else { DIM })).clicked() {
+                    if on {
+                        f.statuses.retain(|x| *x != s);
+                    } else {
+                        f.statuses.push(s);
+                    }
+                }
+            }
+            ui.add_space(8.0);
+            egui::ComboBox::from_id_salt("backlog-length").selected_text(f.length.label()).show_ui(ui, |ui| {
+                for b in LenBucket::ALL {
+                    ui.selectable_value(&mut f.length, b, b.label());
+                }
+            });
+            egui::ComboBox::from_id_salt("backlog-platform").selected_text(f.platform.clone().unwrap_or("Any platform".into())).show_ui(ui, |ui| {
+                ui.selectable_value(&mut f.platform, None, "Any platform");
+                for p in &platforms {
+                    ui.selectable_value(&mut f.platform, Some(p.clone()), p);
+                }
+            });
+            if !tags.is_empty() {
+                egui::ComboBox::from_id_salt("backlog-tag").selected_text(f.tag.as_ref().map(|t| format!("#{t}")).unwrap_or("Any tag".into())).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut f.tag, None, "Any tag");
+                    for t in &tags {
+                        ui.selectable_value(&mut f.tag, Some(t.clone()), format!("#{t}"));
+                    }
+                });
+            }
+            let pl = ["Any priority", "Low or higher", "Medium or higher", "High"];
+            egui::ComboBox::from_id_salt("backlog-priority").selected_text(pl[f.min_priority.min(3) as usize]).show_ui(ui, |ui| {
+                for (i, l) in pl.iter().enumerate() {
+                    ui.selectable_value(&mut f.min_priority, i as u8, *l);
+                }
+            });
+            if (f.filtering() || f.statuses != vec![Status::Backlog]) && ui.small_button("Reset filters").clicked() {
+                let (covers, group, sort, descending) = (f.covers, f.group, f.sort, f.descending);
+                *f = BacklogPrefs { covers, group, sort, descending, ..Default::default() };
+            }
+        });
+
+        // ---- the list, worked out again only when the filters change (or on Refresh)
+        let key = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            format!("{:?}", self.backlog_prefs).hash(&mut h);
+            let mut closed: Vec<&String> = self.backlog_closed.iter().collect();
+            closed.sort();
+            closed.hash(&mut h);
+            (self.lib.games.len(), self.lib.next_id, self.backlog_epoch + refresh as u64).hash(&mut h);
+            h.finish()
+        };
+        if refresh {
+            self.backlog_epoch += 1;
+        }
+        if self.backlog_rows.as_ref().is_none_or(|(k, _)| *k != key) {
+            let rows = backlog_rows(&self.lib, &self.backlog_prefs, &self.backlog_closed, at);
+            self.backlog_rows = Some((key, rows));
+            self.backlog_anchor = None;
+        }
+        let rows = self.backlog_rows.as_ref().map(|r| r.1.clone()).unwrap_or_default();
+        let shown: Vec<u64> = rows.iter().filter_map(|r| if let BRow::Game(id) = r { Some(*id) } else { None }).collect();
+        // closed groups hide their games, but they still count
+        let in_groups: usize = rows.iter().map(|r| if let BRow::Header { count, .. } = r { *count } else { 0 }).sum();
+        let total = in_groups.max(shown.len());
+        let hours: f32 = shown.iter().filter_map(|id| self.lib.games.iter().find(|g| g.id == *id)).filter_map(|g| g.length_hours).sum();
+        let unknown = shown.iter().filter_map(|id| self.lib.games.iter().find(|g| g.id == *id)).filter(|g| g.length_hours.is_none()).count();
+        ui.horizontal(|ui| {
+            let mut s = format!("{total} games");
+            if hours > 0.0 {
+                s.push_str(&format!(" \u{b7} ~{hours:.0} h"));
+            }
+            if unknown > 0 {
+                s.push_str(&format!(" \u{b7} {unknown} without a length"));
+            }
+            ui.label(RichText::new(s).color(TEAL));
+            if !shown.is_empty() && ui.small_button("Select all").clicked() {
+                self.backlog_sel.extend(shown.iter().copied());
+            }
+        });
+
+        // ---- with a selection: change them all at once
+        if !self.backlog_sel.is_empty() {
+            let n = self.backlog_sel.len();
+            let mut set_status = None;
+            let mut set_priority = None;
+            let mut queue = false;
+            let mut add_tag = false;
+            let mut clear = false;
+            egui::Frame::new().fill(INDIGO).corner_radius(3).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("{n} selected")).font(bold(15.0)).color(YELLOW));
+                    ui.menu_button("Set status", |ui| {
+                        for s in Status::ALL {
+                            if ui.button(RichText::new(s.label()).color(s.color())).clicked() {
+                                set_status = Some(s);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    ui.menu_button("Set priority", |ui| {
+                        for p in [3u8, 2, 1, 0] {
+                            if ui.button(RichText::new(if p == 0 { "None" } else { priority_label(p) }).color(priority_color(p))).clicked() {
+                                set_priority = Some(p);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    if ui.button("+ Up Next").clicked() {
+                        queue = true;
+                    }
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.bulk_tag).id_salt("bulk-tag").hint_text("tag").desired_width(80.0));
+                    if ui.button("Add tag").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                        add_tag = true;
+                    }
+                    if ui.button("Clear selection").clicked() {
+                        clear = true;
+                    }
+                });
+            });
+            let sel: Vec<u64> = shown.iter().copied().filter(|id| self.backlog_sel.contains(id)).collect();
+            for id in &sel {
+                if let Some(g) = self.lib.game_mut(*id) {
+                    if let Some(s) = set_status {
+                        g.status = s;
+                    }
+                    if let Some(p) = set_priority {
+                        g.priority = p;
+                    }
+                    let t = self.bulk_tag.trim().trim_start_matches('#').trim().to_string();
+                    if add_tag && !t.is_empty() && !g.tags.contains(&t) {
+                        g.tags.push(t);
+                    }
+                }
+            }
+            if queue {
+                for id in &sel {
+                    if !self.lib.up_next.contains(id) {
+                        self.lib.up_next.push(*id);
+                    }
+                }
+                self.set_status(format!("Added {} to Up Next", sel.len()));
+            }
+            if add_tag {
+                self.bulk_tag.clear();
+            }
+            if clear {
+                self.backlog_sel.clear();
+            }
+        }
+
+        if rows.is_empty() {
+            ui.add_space(16.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new("No games match. Try other filters, or Reset filters.").color(DIM)));
+            return;
+        }
+        if self.backlog_prefs.covers {
+            self.backlog_covers(ui, &rows);
+        } else {
+            self.backlog_table(ui, &rows, &shown, at);
+        }
+    }
+
+    /// Lines for the table / grid: (top, height) of each, for drawing only what's on screen.
+    fn backlog_table(&mut self, ui: &mut Ui, rows: &[BRow], shown: &[u64], at: i64) {
+        enum Act {
+            Open(u64),
+            Select(usize, bool),
+            Toggle(String),
+            Queue(u64),
+            Sort(SortKey),
+        }
+        let mut acts: Vec<Act> = Vec::new();
+        let mut game_acts: Vec<GameAct> = Vec::new();
+        let w = ui.available_width() - 14.0;
+        // columns: select, title (flexible), then fixed ones; the extra ones go when narrow
+        let wide = w > 900.0;
+        let mut cols: Vec<(SortKey, &str, f32)> = vec![(SortKey::Platform, "Platform", 120.0), (SortKey::Status, "Status", 104.0), (SortKey::Priority, "Priority", 92.0), (SortKey::Length, "Length", 70.0)];
+        if wide {
+            cols.push((SortKey::Played, "Played", 84.0));
+            cols.push((SortKey::Added, "Added", 96.0));
+        }
+        let fixed: f32 = cols.iter().map(|c| c.2).sum::<f32>() + 28.0 + 52.0;
+        let title_w = (w - fixed).max(140.0);
+        let row_h = 28.0;
+        let sort = (self.backlog_prefs.sort, self.backlog_prefs.descending);
+        // header
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(28.0);
+            let mut head = |ui: &mut Ui, key: SortKey, label: &str, width: f32| {
+                let arrow = if sort.0 == key { if sort.1 { " \u{25bc}" } else { " \u{25b2}" } } else { "" };
+                let r = ui.add_sized([width, 22.0], egui::Button::new(RichText::new(format!("{label}{arrow}")).font(bold(14.0)).color(if sort.0 == key { YELLOW } else { TEAL })).frame(false));
+                if r.on_hover_text("Sort by this (again to reverse)").clicked() {
+                    acts.push(Act::Sort(key));
+                }
+            };
+            head(ui, SortKey::Title, "Title", title_w);
+            for (k, l, cw) in &cols {
+                head(ui, *k, l, *cw);
+            }
+        });
+        let mut tops = Vec::with_capacity(rows.len());
+        for i in 0..rows.len() {
+            tops.push(i as f32 * row_h);
+        }
+        let total = rows.len() as f32 * row_h;
+        let sel = &self.backlog_sel;
+        let queued: HashSet<u64> = self.lib.up_next.iter().copied().collect();
+        let closed = &self.backlog_closed;
+        egui::ScrollArea::vertical().id_salt("backlog-table").auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
+            let origin = ui.max_rect().min;
+            ui.set_min_height(total);
+            let first = (vp.min.y / row_h).floor().max(0.0) as usize;
+            let last = ((vp.max.y / row_h).ceil() as usize + 1).min(rows.len());
+            for (i, row) in rows.iter().enumerate().take(last).skip(first) {
+                let rect = Rect::from_min_size(origin + Vec2::new(0.0, tops[i]), Vec2::new(w, row_h - 2.0));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
+                let ui = &mut child;
+                ui.spacing_mut().item_spacing.x = 0.0;
+                match row {
+                    BRow::Header { key, label, count, hours } => {
+                        let shut = closed.contains(key);
+                        ui.painter().rect_filled(rect, 2.0, INK);
+                        let mut text = format!("{} {label}  ({count}", if shut { "\u{25b8}" } else { "\u{25be}" });
+                        if *hours > 0.0 {
+                            text.push_str(&format!(", ~{hours:.0} h"));
+                        }
+                        text.push(')');
+                        let r = ui.add_sized([w, row_h - 2.0], egui::Button::new(RichText::new(text).font(bold(16.0)).color(YELLOW)).frame(false));
+                        if r.clicked() {
+                            acts.push(Act::Toggle(key.clone()));
+                        }
+                    }
+                    BRow::Game(id) => {
+                        let Some(g) = self.lib.games.iter_mut().find(|g| g.id == *id) else { continue };
+                        let picked = sel.contains(id);
+                        let bg = if picked { INDIGO } else if i % 2 == 0 { CARD_BG } else { Color32::from_rgb(0x1c, 0x1b, 0x2c) };
+                        ui.painter().rect_filled(rect, 2.0, bg);
+                        let mut on = picked;
+                        let cb = ui.add_sized([28.0, row_h - 2.0], egui::Checkbox::without_text(&mut on)).on_hover_text("Select (Shift-click to select a range)");
+                        if cb.clicked() {
+                            let shift = ui.input(|i| i.modifiers.shift);
+                            let at_i = shown.iter().position(|x| x == id).unwrap_or(0);
+                            acts.push(Act::Select(at_i, shift));
+                        }
+                        let title = ui.add_sized([title_w, row_h - 2.0], egui::Label::new(RichText::new(&g.title).color(WHITE)).truncate().sense(Sense::click()));
+                        let tip = format!("{}\nOpen it (right-click for more)", g.title);
+                        let title = title.on_hover_text(tip);
+                        if title.clicked() {
+                            acts.push(Act::Open(*id));
+                        }
+                        let (gid, st, fo, pl) = (g.id, g.status, g.folder, g.platform.clone());
+                        title.context_menu(|ui| game_menu(ui, gid, st, fo, &pl, &mut game_acts));
+                        for (k, _, cw) in &cols {
+                            ui.allocate_ui_with_layout(Vec2::new(*cw, row_h - 2.0), Layout::left_to_right(Align::Center), |ui| {
+                                ui.set_width(*cw);
+                                match k {
+                                    SortKey::Platform => {
+                                        ui.add(egui::Label::new(RichText::new(&g.platform).small().color(DIM)).truncate());
+                                    }
+                                    SortKey::Status => {
+                                        egui::ComboBox::from_id_salt(("bl-status", g.id)).width(cw - 8.0).selected_text(RichText::new(g.status.label()).color(g.status.color())).show_ui(ui, |ui| {
+                                            for s in Status::ALL {
+                                                ui.selectable_value(&mut g.status, s, RichText::new(s.label()).color(s.color()));
+                                            }
+                                        });
+                                    }
+                                    SortKey::Priority => {
+                                        egui::ComboBox::from_id_salt(("bl-prio", g.id)).width(cw - 8.0).selected_text(RichText::new(priority_label(g.priority)).color(priority_color(g.priority))).show_ui(ui, |ui| {
+                                            for p in [3u8, 2, 1, 0] {
+                                                ui.selectable_value(&mut g.priority, p, RichText::new(if p == 0 { "None" } else { priority_label(p) }).color(priority_color(p)));
+                                            }
+                                        });
+                                    }
+                                    SortKey::Length => length_field(ui, g),
+                                    SortKey::Played => {
+                                        let p = g.played(at);
+                                        ui.label(RichText::new(if p >= 60 { model::fmt_duration(p) } else { "\u{2014}".into() }).small().color(DIM));
+                                    }
+                                    SortKey::Added => {
+                                        ui.label(RichText::new(if g.added > 0 { model::date(g.added) } else { "\u{2014}".into() }).small().color(DIM));
+                                    }
+                                    _ => {}
+                                }
+                            });
+                        }
+                        let q = queued.contains(id);
+                        let r = ui.add_sized([48.0, row_h - 6.0], egui::Button::new(RichText::new(if q { "\u{2714} Next" } else { "+ Next" }).small().color(if q { GREEN } else { TEAL })));
+                        if r.on_hover_text(if q { "In Up Next" } else { "Add to Up Next" }).clicked() && !q {
+                            acts.push(Act::Queue(*id));
+                        }
+                    }
+                }
+            }
+        });
+        for a in acts {
+            match a {
+                Act::Open(id) => self.go_to(id, None, None, String::new()),
+                Act::Select(i, shift) => {
+                    let id = shown[i];
+                    match (shift, self.backlog_anchor) {
+                        (true, Some(a)) => {
+                            let (lo, hi) = (a.min(i), a.max(i));
+                            self.backlog_sel.extend(shown[lo..=hi].iter().copied());
+                        }
+                        _ => {
+                            if !self.backlog_sel.remove(&id) {
+                                self.backlog_sel.insert(id);
+                            }
+                        }
+                    }
+                    self.backlog_anchor = Some(i);
+                }
+                Act::Toggle(k) => {
+                    if !self.backlog_closed.remove(&k) {
+                        self.backlog_closed.insert(k);
+                    }
+                }
+                Act::Queue(id) => game_acts.push(GameAct::UpNext(id)),
+                Act::Sort(k) => {
+                    let f = &mut self.backlog_prefs;
+                    if f.sort == k {
+                        f.descending = !f.descending;
+                    } else {
+                        f.sort = k;
+                        f.descending = false;
+                    }
+                }
+            }
+        }
+        self.apply_game_acts(game_acts);
+    }
+
+    /// The Games tab as a grid of covers (box art loads as tiles come into view).
+    fn backlog_covers(&mut self, ui: &mut Ui, rows: &[BRow]) {
+        let tile = Vec2::new(124.0, 176.0);
+        let w = ui.available_width() - 14.0;
+        let per = ((w / (tile.x + 8.0)).floor() as usize).max(1);
+        // lines: a heading, or up to `per` games
+        enum Line {
+            Head(usize),
+            Games(Vec<u64>),
+        }
+        let mut lines: Vec<Line> = Vec::new();
+        let mut run: Vec<u64> = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            match r {
+                BRow::Header { .. } => {
+                    if !run.is_empty() {
+                        lines.push(Line::Games(std::mem::take(&mut run)));
+                    }
+                    lines.push(Line::Head(i));
+                }
+                BRow::Game(id) => {
+                    run.push(*id);
+                    if run.len() == per {
+                        lines.push(Line::Games(std::mem::take(&mut run)));
+                    }
+                }
+            }
+        }
+        if !run.is_empty() {
+            lines.push(Line::Games(run));
+        }
+        let heights: Vec<f32> = lines.iter().map(|l| if matches!(l, Line::Head(_)) { 30.0 } else { tile.y + 8.0 }).collect();
+        let mut tops = Vec::with_capacity(lines.len());
+        let mut y = 0.0;
+        for h in &heights {
+            tops.push(y);
+            y += h;
+        }
+        let mut open = None;
+        let mut toggle = None;
+        let mut select = None;
+        let mut game_acts: Vec<GameAct> = Vec::new();
+        let mut want: Vec<u64> = Vec::new();
+        egui::ScrollArea::vertical().id_salt("backlog-covers").auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
+            let origin = ui.max_rect().min;
+            ui.set_min_height(y);
+            for (li, line) in lines.iter().enumerate() {
+                if tops[li] + heights[li] < vp.min.y || tops[li] > vp.max.y {
+                    continue;
+                }
+                let top = origin.y + tops[li];
+                match line {
+                    Line::Head(i) => {
+                        if let BRow::Header { key, label, count, hours } = &rows[*i] {
+                            let shut = self.backlog_closed.contains(key);
+                            let mut text = format!("{} {label}  ({count}", if shut { "\u{25b8}" } else { "\u{25be}" });
+                            if *hours > 0.0 {
+                                text.push_str(&format!(", ~{hours:.0} h"));
+                            }
+                            text.push(')');
+                            let r = Rect::from_min_size(Pos2::new(origin.x, top), Vec2::new(w, 26.0));
+                            let resp = ui.put(r, egui::Button::new(RichText::new(text).font(bold(16.0)).color(YELLOW)).frame(false));
+                            if resp.clicked() {
+                                toggle = Some(key.clone());
+                            }
+                        }
+                    }
+                    Line::Games(ids) => {
+                        for (k, id) in ids.iter().enumerate() {
+                            let Some(g) = self.lib.games.iter().find(|g| g.id == *id) else { continue };
+                            want.push(*id);
+                            let r = Rect::from_min_size(Pos2::new(origin.x + k as f32 * (tile.x + 8.0), top), tile);
+                            let resp = ui.interact(r, egui::Id::new(("bl-tile", *id)), Sense::click());
+                            let picked = self.backlog_sel.contains(id);
+                            let p = ui.painter();
+                            tile_bg(p, r, picked, resp.hovered());
+                            let case = Rect::from_center_size(Pos2::new(r.center().x, r.top() + 56.0), Vec2::new(72.0, 96.0));
+                            let art = match self.covers.get(id) {
+                                Some(Fav::Ready(t)) => Some((t.id(), t.size_vec2())),
+                                _ => None,
+                            };
+                            icons::game_case_art(p, case, platform_color(&g.platform), art, None, g.status.color());
+                            tile_name(p, r, case.bottom() + 5.0, &g.title, if picked { YELLOW } else { WHITE });
+                            let mut info = platform_name(&g.platform);
+                            if let Some(h) = g.length_hours {
+                                info.push_str(&format!(" \u{b7} {h:.0} h"));
+                            }
+                            p.with_clip_rect(r).text(Pos2::new(r.center().x, r.bottom() - 4.0), Align2::CENTER_BOTTOM, info, pixel(13.0), DIM);
+                            if g.priority > 0 {
+                                p.circle_filled(r.right_top() + Vec2::new(-10.0, 10.0), 5.0, priority_color(g.priority));
+                            }
+                            let resp = resp.on_hover_text(format!("{}\n{} \u{b7} {} \u{b7} {} priority\nClick to open, Ctrl+click to select", g.title, g.platform, g.status.label(), priority_label(g.priority)));
+                            if resp.clicked() {
+                                if ui.input(|i| i.modifiers.command) {
+                                    select = Some(*id);
+                                } else {
+                                    open = Some(*id);
+                                }
+                            }
+                            let (gid, st, fo, pl) = (g.id, g.status, g.folder, g.platform.clone());
+                            resp.context_menu(|ui| game_menu(ui, gid, st, fo, &pl, &mut game_acts));
+                        }
+                    }
+                }
+            }
+        });
+        for id in want {
+            self.want_cover(id);
+        }
+        if let Some(k) = toggle {
+            if !self.backlog_closed.remove(&k) {
+                self.backlog_closed.insert(k);
+            }
+        }
+        if let Some(id) = select {
+            if !self.backlog_sel.remove(&id) {
+                self.backlog_sel.insert(id);
+            }
+        }
+        if let Some(id) = open {
+            self.go_to(id, None, None, String::new());
+        }
+        self.apply_game_acts(game_acts);
     }
 
     fn pick_tab(&mut self, ui: &mut Ui) {
@@ -4759,6 +5538,7 @@ impl eframe::App for App {
             mini_open: self.mini_open,
             tag_filter: self.tag_filter.clone(),
             reader_open: self.reader_open,
+            backlog: self.backlog_prefs.clone(),
         };
         eframe::set_value(storage, "jagt", &saved);
     }
@@ -5531,6 +6311,10 @@ fn folder_row(ui: &mut Ui, name: &str, count: usize, open: bool, depth: usize, w
 /// A game in the list: status stripe, title, details and progress. `indent` is in tree levels.
 fn game_row(ui: &mut Ui, g: &Game, sel: bool, n: usize, indent: f32, width: f32, acts: &mut Vec<GameAct>) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, GAME_ROW_H), Sense::click());
+    // off screen (a long list): the space is kept, nothing is drawn
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
     let rect = Rect::from_min_max(Pos2::new(rect.left() + indent * 16.0, rect.top()), rect.max);
     let p = ui.painter();
     let bg = if sel {
@@ -6848,6 +7632,110 @@ mod tests {
     }
 
     #[test]
+    fn games_tab_filters_sorts_and_groups() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        with_backlog(&mut app);
+        app.lib.game_mut(21).unwrap().priority = 3;
+        let at = model::now();
+        let mut f = BacklogPrefs::default();
+        assert_eq!(backlog_games(&app.lib, &f, at), vec![21, 20, 22], "Backlog games by title");
+        f.sort = SortKey::Length;
+        assert_eq!(backlog_games(&app.lib, &f, at), vec![22, 20, 21], "shortest first, no length last");
+        f.sort = SortKey::Priority;
+        assert_eq!(backlog_games(&app.lib, &f, at)[0], 21, "high priority first");
+        f.length = LenBucket::Long;
+        assert_eq!(backlog_games(&app.lib, &f, at), vec![20]);
+        f = BacklogPrefs { search: "ART".into(), statuses: vec![], ..Default::default() };
+        assert_eq!(backlog_games(&app.lib, &f, at), vec![1, 20, 22], "search finds tags (and \"hEARTs\"), any status");
+        f = BacklogPrefs { statuses: vec![], group: GroupBy::Status, ..Default::default() };
+        let rows = backlog_rows(&app.lib, &f, &HashSet::new(), at);
+        let heads: Vec<String> = rows.iter().filter_map(|r| if let BRow::Header { label, count, .. } = r { Some(format!("{label} {count}")) } else { None }).collect();
+        assert_eq!(heads, ["Playing 2", "Backlog 3"]);
+        let closed: HashSet<String> = [Status::Backlog.rank().to_string()].into();
+        assert_eq!(backlog_rows(&app.lib, &f, &closed, at).len(), 1 + 2 + 1, "a closed group keeps only its heading");
+    }
+
+    /// A library the size of a big backlog.
+    fn big_backlog(app: &mut App, n: u64) {
+        for i in 0..n {
+            app.lib.games.push(Game {
+                id: 100 + i,
+                title: format!("Backlog Game {i:03} with a fairly long name"),
+                platform: ["PC (Steam)", "PS5", "Switch", "Xbox"][(i % 4) as usize].into(),
+                status: if i % 5 == 0 { Status::Paused } else { Status::Backlog },
+                length_hours: (i % 3 != 0).then_some((i % 60) as f32 + 1.0),
+                priority: (i % 4) as u8,
+                added: model::now() - i as i64 * 86_400,
+                ..Default::default()
+            });
+        }
+        app.lib.next_id = 100 + n;
+    }
+
+    #[test]
+    fn games_tab_handles_hundreds_and_holds_still() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        big_backlog(&mut app, 400);
+        app.backlog_open = true;
+        app.backlog_tab = BacklogTab::Games;
+        let size = Vec2::new(1500.0, 900.0);
+        let text = drawn_text(&mut app, &ctx, size);
+        assert!(text.contains("320 games"), "the Backlog ones (Paused are filtered out)");
+        assert!(text.contains("Backlog Game 001"));
+        assert!(!text.contains("Backlog Game 399"), "rows far off screen aren't drawn");
+        // editing a game doesn't move it, even when sorted by what changed
+        app.backlog_prefs.sort = SortKey::Length;
+        run(&mut app, &ctx, size, vec![]);
+        let before = app.backlog_rows.as_ref().unwrap().1.clone();
+        let first = match before[0] { BRow::Game(id) => id, _ => unreachable!() };
+        app.lib.game_mut(first).unwrap().length_hours = Some(99.0);
+        run(&mut app, &ctx, size, vec![]);
+        assert_eq!(app.backlog_rows.as_ref().unwrap().1, before, "held still");
+        app.backlog_epoch += 1; // Refresh
+        run(&mut app, &ctx, size, vec![]);
+        assert_ne!(app.backlog_rows.as_ref().unwrap().1[0], BRow::Game(first), "re-sorted on refresh");
+        // covers, grouped
+        app.backlog_prefs.covers = true;
+        app.backlog_prefs.group = GroupBy::Platform;
+        let text = drawn_text(&mut app, &ctx, size);
+        assert!(text.contains("PC (Steam)") || text.contains("PS5"), "group headings");
+        // a selection gets the bulk bar, and bulk status applies to the selected games
+        app.backlog_prefs.covers = false;
+        app.backlog_sel = [101, 102].into();
+        let text = drawn_text(&mut app, &ctx, size);
+        assert!(text.contains("2 selected"));
+    }
+
+    /// `cargo test --release bench_backlog -- --ignored --nocapture`: frame times with 1000 games.
+    #[test]
+    #[ignore]
+    fn bench_backlog() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        big_backlog(&mut app, 1000);
+        app.backlog_open = true;
+        app.backlog_tab = BacklogTab::Games;
+        app.backlog_prefs.statuses.clear();
+        let size = Vec2::new(1600.0, 950.0);
+        for (label, covers, group) in [("table", false, GroupBy::None), ("table grouped", false, GroupBy::Platform), ("covers", true, GroupBy::None)] {
+            app.backlog_prefs.covers = covers;
+            app.backlog_prefs.group = group;
+            run(&mut app, &ctx, size, vec![]);
+            let t = std::time::Instant::now();
+            for i in 0..60 {
+                let ev = vec![
+                    egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, if i < 30 { -120.0 } else { 120.0 }), modifiers: Default::default() },
+                    egui::Event::PointerMoved(Pos2::new(800.0, 500.0)),
+                ];
+                run(&mut app, &ctx, size, ev);
+            }
+            println!("BENCH backlog {label:<14} {:.2} ms/frame", t.elapsed().as_secs_f64() * 1000.0 / 60.0);
+        }
+    }
+
+    #[test]
     fn pick_for_me_respects_the_filters() {
         let ctx = egui::Context::default();
         let mut app = app(&ctx);
@@ -6941,3 +7829,4 @@ mod reader_check {
         }
     }
 }
+

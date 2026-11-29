@@ -109,8 +109,15 @@ If you paste a link that already has `&t=95s` or `#range=A40` in it, JAGT keeps 
 - **Tags**: label games ("100%", "co-op") in the Game window; tags filter the games list and Find
   searches them.
 - **Backlog** (header icon):
-  - **Up Next**: the games you mean to play next, in the order you choose (▲ ▼). Add them from the
-    list below it, from a game's **+ Up Next** button, or by right-clicking a game. **Start** sets one
+  - **Games**: every game in one place, built for hundreds. Search, filter by status, length band
+    (under 5 h, 5–15, 15–40, 40+), platform, tag and priority; sort by any column (click its heading);
+    group by platform, status, priority or length; and switch between a **Table** and **Covers**.
+    Status, priority and length can be changed right in the table. Tick games (Shift-click for a
+    range, or **Select all**) to set their status or priority, tag them, or queue them all at once.
+    The list holds still while you edit; **Refresh** re-sorts it.
+  - **Priority**: High / Medium / Low per game, to sort and filter by.
+  - **Up Next**: the games you mean to play next, in the order you choose (▲ ▼). Add them by name,
+    from the Games tab, from a game's **+ Up Next** button, or by right-clicking a game. **Start** sets one
     to Playing; finished and dropped games leave the queue by themselves.
   - **Length**: type how long a game takes to beat (from HowLongToBeat, say). The backlog shows the
     total hours waiting.
