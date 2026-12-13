@@ -150,6 +150,23 @@ fn is_page_noise(line: &str) -> bool {
     if line == "Advertisement" || line.starts_with("Advertisement. ") {
         return true;
     }
+    // breadcrumbs ("Fire Emblem: Fortune's Weave > Guides")
+    if line.ends_with(" > Guides") || line.ends_with(" > Guide") {
+        return true;
+    }
+    // bylines: "by Adam Vitale", "on 17 September, 2026"
+    if let Some(name) = line.strip_prefix("by ") {
+        let words: Vec<&str> = name.split_whitespace().collect();
+        if (1..=3).contains(&words.len()) && words.iter().all(|w| w.starts_with(|c: char| c.is_uppercase())) {
+            return true;
+        }
+    }
+    if let Some(date) = line.strip_prefix("on ") {
+        let parts: Vec<&str> = date.split_whitespace().collect();
+        if parts.len() == 3 && parts[0].chars().all(|c| c.is_ascii_digit()) && parts[2].len() == 4 && parts[2].chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
     const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     let Some(rest) = MONTHS.iter().find_map(|m| line.strip_prefix(m).and_then(|r| r.strip_prefix(' '))) else { return false };
     // "10, 2024 by ..." / "15, 2024 at 4:57 pm"
@@ -271,6 +288,9 @@ pub fn parse(text: &str) -> Vec<Step> {
         for l in text.lines() {
             if let Some(h) = l.trim().strip_prefix("## ") {
                 section = heading(h);
+                continue;
+            }
+            if is_page_noise(l.trim()) {
                 continue;
             }
             let t = plain_item(l);
@@ -638,6 +658,13 @@ Reward: Cheshire Cat.
         assert_eq!(s[1].detail, "Complete Subquest Talisman Hunt");
         assert_eq!(s[1].kind, StepKind::Chest);
         assert!(is_page_noise("June 15, 2024 at 4:57 pm") && !is_page_noise("June 15 is the deadline"));
+        for noise in ["Advertisement. Disable by signing up or signing in", "by Adam Vitale", "on 17 September, 2026", "Fire Emblem: Fortune's Weave > Guides"] {
+            assert!(is_page_noise(noise), "{noise}");
+        }
+        for item in ["by the river, the chest", "on the bridge", "Defeat the boss > then loot"] {
+            assert!(!is_page_noise(item), "{item}");
+        }
+        assert_eq!(parse("Game > Guides\nby Adam Vitale\non 17 September, 2026\nItem one\nAdvertisement. Disable by signing up or signing in\nItem two").iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["Item one", "Item two"]);
         assert!(named_collectible("Return to Miman \u{2013} 3 and talk to him").is_none());
     }
 
