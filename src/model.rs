@@ -293,6 +293,10 @@ pub struct Guide {
     /// ("table:..."), so an update is read the same way. Empty = made some other way.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub import_mode: String,
+    /// Areas you're not playing (another route...): out of sight, out of the progress count, and
+    /// skipped by Next.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_areas: Vec<String>,
 }
 
 /// What a re-import did to a checklist.
@@ -419,13 +423,18 @@ impl Guide {
         g
     }
 
+    /// Whether an item is in play (not in a hidden area).
+    pub fn in_play(&self, s: &Step) -> bool {
+        self.hidden_areas.is_empty() || !self.hidden_areas.contains(&s.section)
+    }
+
     pub fn progress(&self) -> f32 {
         if self.done {
             1.0
         } else if !self.steps.is_empty() {
-            // missed items no longer count against you
-            let counted = self.steps.iter().filter(|s| !s.missed).count().max(1);
-            self.steps.iter().filter(|s| s.done).count() as f32 / counted as f32
+            // missed items, and hidden areas, no longer count against you
+            let counted = self.steps.iter().filter(|s| !s.missed && self.in_play(s)).count().max(1);
+            self.steps.iter().filter(|s| s.done && self.in_play(s)).count() as f32 / counted as f32
         } else {
             self.percent.clamp(0.0, 1.0)
         }
@@ -473,7 +482,7 @@ impl Guide {
     /// The item "Next" points at: the first open story item, or, when only optional ones are
     /// left, the first open optional item.
     pub fn next_index(&self, today: Option<(u32, u32)>) -> Option<usize> {
-        let open = |s: &Step| s.is_open(today);
+        let open = |s: &Step| s.is_open(today) && self.in_play(s);
         self.steps
             .iter()
             .position(|s| open(s) && !s.optional)
@@ -1284,6 +1293,22 @@ mod tests {
         assert_eq!(stats.iter().map(|s| s.month.as_str()).collect::<Vec<_>>(), ["2026-09", "2026-10", "2026-11"]);
         assert_eq!((stats[0].added, stats[2].added, stats[2].finished), (1, 2, 1));
         assert_eq!(lib.backlog(false).len(), 2);
+    }
+
+    #[test]
+    fn hidden_areas_are_out_of_play() {
+        let mut g = Guide {
+            steps: vec![
+                Step { section: "Cai".into(), done: true, ..Step::task("c1") },
+                Step { section: "Leda".into(), ..Step::task("l1") },
+                Step { section: "Cai".into(), ..Step::task("c2") },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(g.next_index(None), Some(1));
+        g.hidden_areas = vec!["Leda".into()];
+        assert_eq!(g.next_index(None), Some(2), "Next skips a hidden area");
+        assert_eq!(g.progress(), 0.5, "and it doesn't count");
     }
 
     #[test]

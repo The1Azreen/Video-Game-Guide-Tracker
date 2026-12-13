@@ -64,6 +64,14 @@ rebuild with `cargo build --release` after changes.
 - `table.rs` reads spreadsheets (CSV from `links::sheet_csv_url`, or tab-separated pasted cells) and guesses
   the item / area / done / number columns. `Guide::import_mode` records how a checklist was read ("text",
   "headings", `TableMap::encode()`), so update checks read the new page the same way (`read_items`).
+- `contents.rs` turns a contents page's links into items with their own `url` (import mode "links");
+  `merge_contents` keeps chapter-detail areas ("... › <chapter>") when the contents page is re-read.
+  Check a real page with `jagt --parse-contents saved.html`.
+- The inbox (`jagt-data/inbox`, `check_inbox` every 2 s) matches saved pages to guides or chapter items by
+  `contents::page_url` + `same_page_key`, and offers them in Guide updates; files move to `done/` or
+  `unmatched/`. Test apps get their own pages and inbox folders (tests run in parallel).
+- `Guide::hidden_areas` are out of play: not drawn, not counted in progress, skipped by `next_index`.
+  Folded areas are UI state, kept in settings (`Saved::closed_areas`), not the library.
 - Re-imports and updates go through `model::merge_steps`, which carries ticks, tick dates, notes and images
   over by item name (same area first). Update checks compare `model::page_body` (comments cut off).
 - `checklist::is_page_noise` drops bylines, comment dates and ad slots ("Advertisement. Disable by...").

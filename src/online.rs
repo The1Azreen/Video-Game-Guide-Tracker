@@ -31,7 +31,8 @@ pub enum Job {
 pub enum Done {
     Title { game: u64, guide: u64, title: Option<String> },
     Favicon { host: String, image: Option<egui::ColorImage> },
-    PageText { guide: u64, text: Result<String, String> },
+    /// The page's readable text, and (for web pages) its HTML, for reading contents pages' links.
+    PageText { guide: u64, text: Result<String, String>, html: Option<String> },
     Cover { game: u64, image: Option<egui::ColorImage> },
     /// (id, display name): SteamID64 + profile name, or gamertag for Xbox.
     Account { source: Source, result: Result<(String, String), String> },
@@ -88,7 +89,10 @@ impl Online {
                         let image = favicon(&agent, &host);
                         Done::Favicon { host, image }
                     }
-                    Job::PageText { guide, url } => Done::PageText { guide, text: page_text(&agent, &url) },
+                    Job::PageText { guide, url } => match page_text(&agent, &url) {
+                        Ok((text, html)) => Done::PageText { guide, text: Ok(text), html },
+                        Err(e) => Done::PageText { guide, text: Err(e), html: None },
+                    },
                     Job::Cover { game, title, file, allow_net } => Done::Cover { game, image: cover(&agent, game, &title, file.as_deref(), allow_net) },
                     Job::CheckAccount { source, key, profile } => Done::Account {
                         source,
@@ -303,9 +307,9 @@ fn fetch_title(agent: &ureq::Agent, url: &str) -> Option<String> {
     }
 }
 
-fn page_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
+fn page_text(agent: &ureq::Agent, url: &str) -> Result<(String, Option<String>), String> {
     if let Some(csv) = links::sheet_csv_url(url) {
-        return sheet_text(agent, &csv);
+        return sheet_text(agent, &csv).map(|t| (t, None));
     }
     let resp = agent.get(url).call().map_err(|e| match e {
         ureq::Error::Status(401 | 403 | 429, _) => {
@@ -316,11 +320,12 @@ fn page_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
     })?;
     let mut buf = Vec::new();
     resp.into_reader().take(8 << 20).read_to_end(&mut buf).map_err(|e| e.to_string())?;
-    let text = html_to_text(&String::from_utf8_lossy(&buf));
+    let html = String::from_utf8_lossy(&buf).into_owned();
+    let text = html_to_text(&html);
     if text.trim().is_empty() {
         Err("The page had no readable text (it may need a login or JavaScript). Copy and paste the text instead.".into())
     } else {
-        Ok(text)
+        Ok((text, Some(html)))
     }
 }
 
@@ -473,7 +478,7 @@ fn clean(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn decode_entities(s: &str) -> String {
+pub fn decode_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(i) = rest.find('&') {

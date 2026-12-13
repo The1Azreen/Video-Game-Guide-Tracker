@@ -47,6 +47,17 @@ If you paste a link that already has `&t=95s` or `#range=A40` in it, JAGT keeps 
     shared as "anyone with the link", or use File ▸ Download ▸ CSV and **Open file…**). Cells copied out
     of any spreadsheet work too. JAGT picks the item, area and done columns, and you can change them;
     a done column's ticks come along if you ask.
+  - **Contents pages**: open a saved contents page (a guide split over many pages, like Neoseeker's
+    or a wiki's) and tick **Contents page: one item per link**. Each chapter becomes an item that opens
+    its own page, grouped the way the page groups them, so Resume always lands on your chapter.
+  - **Inbox folder** (Settings ▸ Inbox): save a guide page into `inbox` with Ctrl+S ("Webpage, HTML
+    only") and JAGT picks it up within seconds. It finds the guide by the address the browser saved in
+    the page: the guide's own page updates its checklist, and one chapter's page adds that chapter's
+    items under it. You review it in **Guide updates** first, and your ticks are kept. Made for sites that
+    block JAGT, like Neoseeker. Pages it can't place go to `inbox\unmatched`.
+  - **Areas**: folded areas stay folded next time. Right-click an area's heading to fold or unfold them
+    all, or **Hide this area** (another route you're not playing): it leaves the list, the progress
+    count and Next. The hidden areas are listed at the top to bring back.
   - **Replace** keeps your progress: items found again (by name, in the same area first) keep their
     ticks, notes and images. The window says what will be kept, added and lost before you apply it.
   - **Guide updates**: **Check for updates** (a guide's … menu, the checklist's … menu, or **Settings ▸

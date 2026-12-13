@@ -9,6 +9,7 @@ use crate::icons;
 use crate::links;
 use crate::accounts::{self, Source};
 use crate::checklist;
+use crate::contents;
 use crate::hotkeys::{self, HotAction, Hotkeys};
 use crate::model::{self, Folder, Game, Guide, Kind, Library, LogEntry, Status, Step, StepKind, StepState};
 use crate::online::{self, Done, Job, Online};
@@ -66,11 +67,13 @@ struct Saved {
     reader_open: bool,
     /// Backlog Games tab: filters, sort, grouping, view.
     backlog: BacklogPrefs,
+    /// Checklist areas folded away, by (guide, area).
+    closed_areas: Vec<(u64, String)>,
 }
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { filter: None, selected: None, online: true, glow: true, animate: true, folder_view: true, closed_folders: Vec::new(), ex_layout: ExplorerLayout::Icons, compact_rows: false, view: ViewMode::All, steam_key: String::new(), steam_profile: String::new(), steam_id: String::new(), steam_name: String::new(), xbox_key: String::new(), xbox_tag: String::new(), explorer_open: false, ex_path: Vec::new(), window_size: None, maximized: false, mini_open: false, tag_filter: None, reader_open: false, backlog: BacklogPrefs::default() }
+        Saved { filter: None, selected: None, online: true, glow: true, animate: true, folder_view: true, closed_folders: Vec::new(), ex_layout: ExplorerLayout::Icons, compact_rows: false, view: ViewMode::All, steam_key: String::new(), steam_profile: String::new(), steam_id: String::new(), steam_name: String::new(), xbox_key: String::new(), xbox_tag: String::new(), explorer_open: false, ex_path: Vec::new(), window_size: None, maximized: false, mini_open: false, tag_filter: None, reader_open: false, backlog: BacklogPrefs::default(), closed_areas: Vec::new() }
     }
 }
 
@@ -234,6 +237,13 @@ pub struct App {
     /// Spreadsheet columns chosen by hand (None = worked out).
     bulk_map: Option<table::TableMap>,
     bulk_take_ticks: bool,
+    /// The paste window's page as HTML, with its address (a saved or fetched page), and
+    /// whether to read it as a contents page.
+    bulk_html: Option<(String, String)>,
+    bulk_links: bool,
+    /// Saved pages dropped here are brought in (jagt-data/inbox).
+    inbox_dir: PathBuf,
+    last_inbox_check: f64,
     /// Guides being fetched to check for updates, and the updates found.
     update_checks: HashSet<u64>,
     guide_updates: Vec<GuideUpdate>,
@@ -632,7 +642,11 @@ struct GuideUpdate {
     guide: u64,
     /// "Game › Guide"
     title: String,
+    /// Where it came from, e.g. "Inbox: page.html" (empty = fetched).
+    from: String,
     text: String,
+    /// The page's text is kept as the next baseline (not for a single chapter's page).
+    keep_text: bool,
     /// The checklist read from the new page, merged with your progress (None when the checklist
     /// wasn't made from the page directly, so it can't be redone automatically).
     merged: Option<(Vec<Step>, model::MergeReport)>,
@@ -640,10 +654,15 @@ struct GuideUpdate {
     lines: Vec<String>,
 }
 
-/// A guide's text read into items the way `mode` says ("text", "headings", "table:...", or ""
-/// for "work it out"). `csv` = the text is CSV. Returns the items, the spreadsheet columns used
+/// A guide's text read into items the way `mode` says ("text", "headings", "table:...", "links"
+/// for a contents page's links, or "" for "work it out"). `csv` = the text is CSV; `html` = the
+/// page's HTML and address (needed for "links"). Returns the items, the spreadsheet columns used
 /// (for a table) and the column names.
-fn read_items(text: &str, mode: &str, csv: bool, take_ticks: bool) -> (Vec<Step>, Option<table::TableMap>, Vec<String>) {
+fn read_items(text: &str, mode: &str, csv: bool, take_ticks: bool, html: Option<(&str, &str)>) -> (Vec<Step>, Option<table::TableMap>, Vec<String>) {
+    if mode == "links" {
+        let found = html.map(|(h, page)| contents::links(h, page)).unwrap_or_default();
+        return (contents::steps(&found), None, Vec::new());
+    }
     if let Some(map) = table::TableMap::decode(mode) {
         let sep = if csv { ',' } else { table::looks_tabular(text).unwrap_or(',') };
         return table::parse(text, sep, Some(&map), take_ticks);
@@ -659,6 +678,37 @@ fn read_items(text: &str, mode: &str, csv: bool, take_ticks: bool) -> (Vec<Step>
     } else {
         (checklist::parse(text), None, Vec::new())
     }
+}
+
+/// A contents page: plenty of links in lists, and most of its text is those links.
+fn is_contents_page(html: &str, page: &str, text: &str) -> bool {
+    let found = contents::links(html, page);
+    let link_chars: usize = found.iter().map(|l| l.text.chars().count()).sum();
+    let text_chars = model::page_body(text).chars().filter(|c| !c.is_whitespace()).count().max(1);
+    contents::looks_like_contents(&found) && link_chars * 10 >= text_chars * 3
+}
+
+/// A re-read of a contents page, merged with what you have: chapter details brought in from
+/// chapter pages (areas named "... › <chapter>") stay under their chapter.
+fn merge_contents(old: &[Step], new: Vec<Step>) -> (Vec<Step>, model::MergeReport) {
+    let names: Vec<String> = new.iter().map(|s| s.text.clone()).collect();
+    let parent_of = |s: &Step| names.iter().position(|n| s.section.ends_with(&format!(" \u{203a} {n}")));
+    let (details, rest): (Vec<&Step>, Vec<&Step>) = old.iter().partition(|s| parent_of(s).is_some());
+    let rest: Vec<Step> = rest.into_iter().cloned().collect();
+    let (mut merged, report) = model::merge_steps(&rest, new);
+    // put each chapter's details back right after it, in their old order
+    for name in names.iter().rev() {
+        let mine: Vec<Step> = details.iter().filter(|s| s.section.ends_with(&format!(" \u{203a} {name}"))).map(|s| (*s).clone()).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        if let Some(at) = merged.iter().position(|s| &s.text == name) {
+            let tail = merged.split_off(at + 1);
+            merged.extend(mine);
+            merged.extend(tail);
+        }
+    }
+    (merged, report)
 }
 
 /// The reader: a guide's text, split into lines, with remembered heights so only what's on
@@ -768,6 +818,16 @@ impl App {
             bulk_csv: false,
             bulk_map: None,
             bulk_take_ticks: false,
+            bulk_html: None,
+            bulk_links: false,
+            inbox_dir: if persist {
+                model::data_dir().join("inbox")
+            } else {
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::env::temp_dir().join(format!("jagt-test-inbox-{}-{n}", std::process::id()))
+            },
+            last_inbox_check: -10.0,
             update_checks: HashSet::new(),
             guide_updates: Vec::new(),
             updates_open: false,
@@ -782,7 +842,7 @@ impl App {
             left_view: false,
             hide_done: false,
             list_search: String::new(),
-            collapsed: HashSet::new(),
+            collapsed: saved.closed_areas.iter().cloned().collect(),
             scroll_to_next: false,
             file_mtime: None,
             last_file_check: 0.0,
@@ -1232,7 +1292,25 @@ impl App {
     }
 
     /// A guide's page, fetched for an update check: compare it with the copy kept last time.
-    fn got_update_text(&mut self, guide: u64, text: Result<String, String>) {
+    /// A guide's new page, read the way its checklist was made and merged with your progress.
+    /// `html` = the page's HTML and address, for contents pages.
+    fn build_update(&self, game: &Game, gd: &Guide, text: &str, html: Option<(&str, &str)>) -> (Option<(Vec<Step>, model::MergeReport)>, Vec<String>) {
+        let csv = links::sheet_csv_url(&gd.url).is_some();
+        // a checklist whose items mostly open their own pages was made from a contents page
+        let linked = !gd.steps.is_empty() && gd.steps.iter().filter(|s| !s.url.is_empty()).count() * 2 > gd.steps.len();
+        let mode = if gd.import_mode.is_empty() && linked && html.is_some() { "links" } else { gd.import_mode.as_str() };
+        let (steps, _, _) = read_items(text, mode, csv, false, html);
+        let merged = (!steps.is_empty())
+            .then(|| if mode == "links" { merge_contents(&gd.steps, steps) } else { model::merge_steps(&gd.steps, steps) })
+            // a checklist made some other way only gets redone if it clearly matches
+            .filter(|(_, r)| !mode.is_empty() || gd.steps.is_empty() || r.match_rate() >= 0.6);
+        let old = model::load_page(&self.pages_dir, gd.id).unwrap_or_default();
+        let lines = model::new_lines(&model::page_body(&old), &model::page_body(text));
+        let _ = game;
+        (merged, lines)
+    }
+
+    fn got_update_text(&mut self, guide: u64, text: Result<String, String>, html: Option<String>) {
         let Some((game, gd)) = self.lib.games.iter().find_map(|g| g.guides.iter().find(|x| x.id == guide).map(|x| (g, x))) else { return };
         let title = format!("{} \u{203a} {}", game.title, gd.title);
         // (unchanged, updated, first look)
@@ -1253,13 +1331,8 @@ impl App {
                     if lines.is_empty() && gone.is_empty() {
                         same += 1;
                     } else {
-                        let csv = links::sheet_csv_url(&gd.url).is_some();
-                        let (steps, _, _) = read_items(&new, &gd.import_mode, csv, false);
-                        let merged = (!steps.is_empty() && !gd.steps.is_empty())
-                            .then(|| model::merge_steps(&gd.steps, steps))
-                            // a checklist made some other way only gets redone if it clearly matches
-                            .filter(|(_, r)| !gd.import_mode.is_empty() || r.match_rate() >= 0.6);
-                        let up = GuideUpdate { game: game.id, guide, title, text: new, merged, lines };
+                        let (merged, lines) = self.build_update(game, gd, &new, html.as_deref().map(|h| (h, gd.url.as_str())));
+                        let up = GuideUpdate { game: game.id, guide, title, from: String::new(), text: new, keep_text: true, merged, lines };
                         self.guide_updates.retain(|u| u.guide != guide);
                         self.guide_updates.push(up);
                         self.updates_open = true;
@@ -1307,6 +1380,9 @@ impl App {
                         egui::Frame::new().fill(CARD_BG).stroke(Stroke::new(1.0f32, INDIGO)).corner_radius(3).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.label(RichText::new(&u.title).font(bold(16.0)).color(YELLOW));
+                            if !u.from.is_empty() {
+                                ui.label(RichText::new(&u.from).small().color(DIM));
+                            }
                             match &u.merged {
                                 Some((_, r)) => {
                                     ui.label(RichText::new(r.summary()).color(TEAL));
@@ -1355,7 +1431,9 @@ impl App {
                 self.open_guide(g, id);
             } else {
                 let u = self.guide_updates.remove(i);
-                let _ = model::save_page(&self.pages_dir, u.guide, &u.text);
+                if u.keep_text {
+                    let _ = model::save_page(&self.pages_dir, u.guide, &u.text);
+                }
                 if self.reader.as_ref().is_some_and(|r| r.guide == u.guide) {
                     self.reader = None;
                 }
@@ -1376,6 +1454,124 @@ impl App {
         if !open {
             self.updates_open = false;
         }
+    }
+
+    /// Saved pages dropped in the inbox folder: each is matched to its guide (or to one chapter of
+    /// a linked guide) by the address the browser saved in it, and offered as an update.
+    fn check_inbox(&mut self, now: f64) {
+        if now - self.last_inbox_check < 2.0 {
+            return;
+        }
+        self.last_inbox_check = now;
+        let Ok(rd) = std::fs::read_dir(&self.inbox_dir) else { return };
+        let files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "txt" | "csv")))
+            // still being written by the browser? leave it for the next look
+            .filter(|p| mtime(p).and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs_f64() > 1.0))
+            .collect();
+        for path in files {
+            self.inbox_file(&path);
+        }
+    }
+
+    fn inbox_file(&mut self, path: &std::path::Path) {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("page").to_string();
+        let move_to = |dir: &str| {
+            let d = path.parent().unwrap_or(std::path::Path::new(".")).join(dir);
+            let _ = std::fs::create_dir_all(&d);
+            let mut to = d.join(&name);
+            if to.exists() {
+                to = d.join(format!("{}-{name}", model::now()));
+            }
+            let _ = std::fs::rename(path, to);
+        };
+        let Ok(bytes) = std::fs::read(path) else { return };
+        let raw = String::from_utf8_lossy(&bytes).into_owned();
+        let html = raw.contains("<html") || raw.contains("<HTML") || raw.contains("<body");
+        let page = contents::page_url(&raw);
+        let text = if html { online::html_to_text(&raw) } else { raw.clone() };
+        let key = page.as_deref().map(contents::same_page_key);
+        // which guide (or which chapter of a linked guide) is this page?
+        let mut hit: Option<(u64, u64, Option<usize>)> = None;
+        if let Some(k) = &key {
+            'find: for g in &self.lib.games {
+                for gd in &g.guides {
+                    if contents::same_page_key(&gd.url) == *k {
+                        hit = Some((g.id, gd.id, None));
+                        break 'find;
+                    }
+                }
+            }
+            if hit.is_none() {
+                'steps: for g in &self.lib.games {
+                    for gd in &g.guides {
+                        if let Some(i) = gd.steps.iter().position(|s| !s.url.is_empty() && contents::same_page_key(&s.url) == *k) {
+                            hit = Some((g.id, gd.id, Some(i)));
+                            break 'steps;
+                        }
+                    }
+                }
+            }
+        }
+        let Some((gid, lid, chapter)) = hit else {
+            move_to("unmatched");
+            let why = if page.is_none() { "it doesn't say which page it is (save it as \"Webpage, HTML only\")" } else { "no guide has that page's link" };
+            self.set_status_for(format!("Inbox: {name} wasn't brought in: {why}. It's in inbox\\unmatched; use Paste checklist \u{25b8} Open file\u{2026} instead."), 10.0);
+            return;
+        };
+        let game = self.lib.games.iter().find(|g| g.id == gid).unwrap();
+        let gd = game.guides.iter().find(|x| x.id == lid).unwrap();
+        let page = page.unwrap_or_default();
+        let up = match chapter {
+            None => {
+                let (merged, lines) = self.build_update(game, gd, &text, html.then_some((raw.as_str(), page.as_str())));
+                GuideUpdate { game: gid, guide: lid, title: format!("{} \u{203a} {}", game.title, gd.title), from: format!("Inbox: {name}"), text: text.clone(), keep_text: true, merged, lines }
+            }
+            Some(i) => {
+                // one chapter's page: its items go in an area of their own, right after the chapter
+                let parent = &gd.steps[i];
+                let area = if parent.section.is_empty() { parent.text.clone() } else { format!("{} \u{203a} {}", parent.section, parent.text) };
+                let mut items = checklist::parse(&text);
+                if items.len() > 150 {
+                    items = checklist::parse_headings(&text);
+                }
+                for s in &mut items {
+                    s.section = area.clone();
+                    s.url = page.clone();
+                }
+                let old_area: Vec<Step> = gd.steps.iter().filter(|s| s.section == area).cloned().collect();
+                let (chapter_items, report) = model::merge_steps(&old_area, items);
+                let mut all: Vec<Step> = gd.steps.iter().filter(|s| s.section != area).cloned().collect();
+                let at = all.iter().position(|s| s.text == parent.text && s.url == parent.url).map_or(all.len(), |p| p + 1);
+                let tail = all.split_off(at);
+                all.extend(chapter_items);
+                all.extend(tail);
+                GuideUpdate {
+                    game: gid,
+                    guide: lid,
+                    title: format!("{} \u{203a} {} \u{203a} {}", game.title, gd.title, parent.text),
+                    from: format!("Inbox: {name} (one chapter's page)"),
+                    text: text.clone(),
+                    keep_text: false,
+                    merged: all.iter().any(|s| s.section == area).then_some((all, report)),
+                    lines: Vec::new(),
+                }
+            }
+        };
+        move_to("done");
+        if up.merged.as_ref().is_some_and(|(_, r)| r.added.is_empty() && r.gone.is_empty()) && up.lines.is_empty() {
+            self.set_status_for(format!("Inbox: {name} has nothing new for {}", up.title), 6.0);
+            if up.keep_text {
+                let _ = model::save_page(&self.pages_dir, up.guide, &up.text);
+            }
+            return;
+        }
+        self.set_status_for(format!("Inbox: {name} brought in for {}", up.title), 6.0);
+        self.guide_updates.retain(|u| !(u.guide == up.guide && u.title == up.title));
+        self.guide_updates.push(up);
+        self.updates_open = true;
     }
 
     /// Checks whether guide pages still exist (all games, or one).
@@ -1466,11 +1662,11 @@ impl App {
                     };
                     self.set_status(self.sync_note.clone());
                 }
-                Done::PageText { guide, text } if self.update_checks.contains(&guide) => {
+                Done::PageText { guide, text, html } if self.update_checks.contains(&guide) => {
                     self.update_checks.remove(&guide);
-                    self.got_update_text(guide, text);
+                    self.got_update_text(guide, text, html);
                 }
-                Done::PageText { guide, text } => {
+                Done::PageText { guide, text, html } => {
                     if self.reader_fetching == Some(guide) {
                         // for the reader: keep it beside the library
                         self.reader_fetching = None;
@@ -1490,11 +1686,14 @@ impl App {
                             self.bulk_fetching = false;
                             match text {
                                 Ok(t) => {
+                                    let url = self.lib.games.iter().flat_map(|g| &g.guides).find(|g| g.id == guide).map(|g| g.url.clone()).unwrap_or_default();
+                                    // a Google Sheet comes back as CSV
+                                    self.bulk_csv = links::sheet_csv_url(&url).is_some();
+                                    self.bulk_map = None;
+                                    self.bulk_links = html.as_deref().is_some_and(|h| is_contents_page(h, &url, &t));
+                                    self.bulk_html = html.map(|h| (h, url));
                                     *buf = t;
                                     self.bulk_error = None;
-                                    // a Google Sheet comes back as CSV
-                                    self.bulk_csv = self.lib.games.iter().flat_map(|g| &g.guides).find(|g| g.id == guide).is_some_and(|g| links::sheet_csv_url(&g.url).is_some());
-                                    self.bulk_map = None;
                                 }
                                 Err(e) => self.bulk_error = Some(e),
                             }
@@ -2594,12 +2793,12 @@ impl App {
             return;
         }
 
-        // ---- overall progress
+        // ---- overall progress (hidden areas are out of play)
         let states: Vec<StepState> = guide.steps.iter().map(|s| s.state(today)).collect();
-        let total = guide.steps.len();
-        let done = states.iter().filter(|s| **s == StepState::Done).count();
-        let missed = states.iter().filter(|s| **s == StepState::Missed).count();
-        let due = states.iter().filter(|s| **s == StepState::DueSoon).count();
+        let in_play: Vec<bool> = guide.steps.iter().map(|s| guide.in_play(s)).collect();
+        let total = in_play.iter().filter(|p| **p).count();
+        let counts = |st: StepState| states.iter().zip(&in_play).filter(|(s, p)| **p && **s == st).count();
+        let (done, missed, due) = (counts(StepState::Done), counts(StepState::Missed), counts(StepState::DueSoon));
         let counted = (total - missed).max(1);
         ui.horizontal(|ui| {
             let frac = done as f32 / counted as f32;
@@ -2625,7 +2824,7 @@ impl App {
             // ---- What's left: area by area
             let mut areas: Vec<(String, Vec<usize>)> = Vec::new();
             for (i, s) in guide.steps.iter().enumerate() {
-                if !matches!(states[i], StepState::Open | StepState::DueSoon) {
+                if !matches!(states[i], StepState::Open | StepState::DueSoon) || !in_play[i] {
                     continue;
                 }
                 match areas.iter_mut().find(|a| a.0 == s.section) {
@@ -2755,7 +2954,8 @@ impl App {
             let q = list_search.to_lowercase();
             let (kind_filter, scope, hide, area_filter) = (*list_kind, *list_scope, *hide_done, list_section.clone());
             let visible = |i: usize, s: &Step| {
-                kind_filter.is_none_or(|k| s.kind == k)
+                in_play[i]
+                    && kind_filter.is_none_or(|k| s.kind == k)
                     && scope.is_none_or(|o| s.optional == o)
                     && (!hide || matches!(states[i], StepState::Open | StepState::DueSoon))
                     && area_filter.as_ref().is_none_or(|a| *a == s.section)
@@ -2764,7 +2964,7 @@ impl App {
             // per-area counts (respecting the type / story filters)
             let mut areas: Vec<(String, usize, usize)> = Vec::new();
             for (i, s) in guide.steps.iter().enumerate() {
-                if !kind_filter.is_none_or(|k| s.kind == k) || !scope.is_none_or(|o| s.optional == o) || states[i] == StepState::Missed {
+                if !kind_filter.is_none_or(|k| s.kind == k) || !scope.is_none_or(|o| s.optional == o) || states[i] == StepState::Missed || !in_play[i] {
                     continue;
                 }
                 let d = (states[i] == StepState::Done) as usize;
@@ -2780,6 +2980,19 @@ impl App {
             let shown = guide.steps.iter().enumerate().filter(|(i, s)| visible(*i, s)).count();
             let scroll_next = std::mem::take(scroll_to_next);
             let mut toggle_section = None;
+            // area menu: 0 fold all, 1 unfold all, 2 hide this one, 3 show a hidden one again
+            let mut area_act: Option<(u8, String)> = None;
+            if !guide.hidden_areas.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    let n = guide.hidden_areas.len();
+                    ui.label(RichText::new(if n == 1 { "1 area hidden:".to_string() } else { format!("{n} areas hidden:") }).small().color(DIM));
+                    for a in &guide.hidden_areas {
+                        if ui.small_button(format!("{a}  \u{2715}")).on_hover_text("Show this area again").clicked() {
+                            area_act = Some((3, a.clone()));
+                        }
+                    }
+                });
+            }
 
             // keyboard: a highlight that moves through the items on show
             let navigable: Vec<usize> = (0..guide.steps.len())
@@ -2851,9 +3064,25 @@ impl App {
                             let (d, n) = areas.iter().find(|a| a.0 == s.section).map_or((0, 0), |a| (a.1, a.2));
                             let shut = collapsed.contains(&(aid, s.section.clone()));
                             ui.add_space(4.0);
-                            if section_header(ui, &s.section, d, n, shut).clicked() {
+                            let head = section_header(ui, &s.section, d, n, shut);
+                            if head.clicked() {
                                 toggle_section = Some(s.section.clone());
                             }
+                            head.context_menu(|ui| {
+                                if ui.button("Fold every area").clicked() {
+                                    area_act = Some((0, String::new()));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Unfold every area").clicked() {
+                                    area_act = Some((1, String::new()));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Hide this area (not playing it)").on_hover_text("Another route, a mode you're skipping...: out of sight, out of the progress count, and skipped by Next").clicked() {
+                                    area_act = Some((2, s.section.clone()));
+                                    ui.close_menu();
+                                }
+                            });
                             ui.add_space(4.0);
                         }
                     }
@@ -2898,6 +3127,27 @@ impl App {
                 if !collapsed.remove(&key) {
                     collapsed.insert(key);
                 }
+            }
+            match area_act {
+                Some((0, _)) => {
+                    for s in &guide.steps {
+                        if !s.section.is_empty() {
+                            collapsed.insert((aid, s.section.clone()));
+                        }
+                    }
+                }
+                Some((1, _)) => collapsed.retain(|(g, _)| *g != aid),
+                Some((2, a)) => {
+                    if !guide.hidden_areas.contains(&a) {
+                        guide.hidden_areas.push(a);
+                    }
+                    guide.follow_checklist(today);
+                }
+                Some((3, a)) => {
+                    guide.hidden_areas.retain(|x| *x != a);
+                    guide.follow_checklist(today);
+                }
+                _ => {}
             }
         }
 
@@ -3535,7 +3785,7 @@ impl App {
         let key = {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             self.bulk.as_ref().map(|b| &b.1).hash(&mut h);
-            (self.bulk_headings, self.bulk_csv, self.bulk_take_ticks, self.bulk_replace, existing).hash(&mut h);
+            (self.bulk_headings, self.bulk_csv, self.bulk_take_ticks, self.bulk_replace, existing, self.bulk_links).hash(&mut h);
             format!("{:?}", self.bulk_map).hash(&mut h);
             h.finish()
         };
@@ -3546,8 +3796,10 @@ impl App {
                 None if self.bulk_headings => "headings".to_string(),
                 None => "text".to_string(),
             };
-            let (steps, map, headers) = read_items(text, &mode, self.bulk_csv, self.bulk_take_ticks);
-            let report = (self.bulk_replace && existing > 0).then(|| model::merge_steps(&old_steps, steps.clone()).1);
+            let html = self.bulk_html.as_ref().filter(|_| self.bulk_links).map(|(h, u)| (h.as_str(), u.as_str()));
+            let mode = if html.is_some() { "links".to_string() } else { mode };
+            let (steps, map, headers) = read_items(text, &mode, self.bulk_csv, self.bulk_take_ticks, html);
+            let report = (self.bulk_replace && existing > 0).then(|| if self.bulk_links { merge_contents(&old_steps, steps.clone()).1 } else { model::merge_steps(&old_steps, steps.clone()).1 });
             self.bulk_cache = Some(BulkParse { key, steps, map, headers, report });
         }
         let has_headings = self.bulk.as_ref().is_some_and(|b| b.1.lines().any(|l| l.starts_with("## ")));
@@ -3637,6 +3889,16 @@ impl App {
                         ui.checkbox(&mut self.bulk_take_ticks, "Tick the items the sheet's Done column has ticked")
                             .on_hover_text("For your own copy of a sheet. A guide's blank template has nothing ticked anyway.");
                     }
+                } else if let Some((h, u)) = &self.bulk_html {
+                    let n_links = contents::links(h, u).len();
+                    if n_links > 0 {
+                        ui.checkbox(&mut self.bulk_links, format!("Contents page: one item per link ({n_links}), each opening its own page"))
+                            .on_hover_text("For a guide split over many pages (Neoseeker, wikis): each chapter becomes an item, and Resume opens the chapter you're on.");
+                    }
+                    if !self.bulk_links && (has_headings || self.bulk_headings) {
+                        ui.checkbox(&mut self.bulk_headings, "Use only the page's headings as items")
+                            .on_hover_text("For long walkthroughs written as prose: one item per chapter / section heading.");
+                    }
                 } else if has_headings || self.bulk_headings {
                     ui.checkbox(&mut self.bulk_headings, "Use only the page's headings as items")
                         .on_hover_text("For long walkthroughs written as prose: one item per chapter / section heading.");
@@ -3697,8 +3959,16 @@ impl App {
                     Ok(bytes) => {
                         let raw = String::from_utf8_lossy(&bytes).into_owned();
                         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                        let html = ext == "html" || ext == "htm";
+                        let text = if html { online::html_to_text(&raw) } else { raw.clone() };
+                        // a saved page keeps its HTML, for a contents page's links
+                        self.bulk_html = html.then(|| {
+                            let page = contents::page_url(&raw).unwrap_or_else(|| url.clone());
+                            (raw.clone(), page)
+                        });
+                        self.bulk_links = self.bulk_html.as_ref().is_some_and(|(h, u)| is_contents_page(h, u, &text));
                         if let Some((_, buf)) = &mut self.bulk {
-                            *buf = if ext == "html" || ext == "htm" { online::html_to_text(&raw) } else { raw };
+                            *buf = text;
                         }
                         self.bulk_csv = ext == "csv";
                         self.bulk_map = None;
@@ -3728,9 +3998,11 @@ impl App {
             let cache = self.bulk_cache.take();
             let mode = match cache.as_ref().and_then(|c| c.map.clone()) {
                 Some(m) => m.encode(),
+                None if self.bulk_links && self.bulk_html.is_some() => "links".to_string(),
                 None if self.bulk_headings => "headings".to_string(),
                 None => "text".to_string(),
             };
+            let links_mode = mode == "links";
             let parsed = cache.map(|c| c.steps).unwrap_or_default();
             let replace = self.bulk_replace;
             let mut msg = format!("Added {n} items");
@@ -3738,7 +4010,7 @@ impl App {
                 let today = game.today();
                 if let Some(g) = game.guides.iter_mut().find(|g| g.id == guide_id) {
                     if replace && !g.steps.is_empty() {
-                        let (merged, report) = model::merge_steps(&g.steps, parsed);
+                        let (merged, report) = if links_mode { merge_contents(&g.steps, parsed) } else { model::merge_steps(&g.steps, parsed) };
                         g.steps = merged;
                         msg = format!("Checklist replaced: {}", report.summary());
                     } else {
@@ -5180,7 +5452,7 @@ impl App {
             for gd in &g.guides {
                 let next = gd.next_index(today);
                 for (i, s) in gd.steps.iter().enumerate() {
-                    if !s.is_open(today) || !s.is_missable() {
+                    if !s.is_open(today) || !s.is_missable() || !gd.in_play(s) {
                         continue;
                     }
                     let hidden = g.spoiler_guard && next.is_some_and(|n| i > n) && !self.revealed.contains(&(gd.id, i));
@@ -5767,6 +6039,8 @@ impl App {
         self.bulk_csv = false;
         self.bulk_map = None;
         self.bulk_take_ticks = false;
+        self.bulk_html = None;
+        self.bulk_links = false;
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
@@ -5886,6 +6160,20 @@ impl App {
                     ui.label(RichText::new(&self.account_note).small().color(YELLOW));
                 }
                 ui.label(RichText::new("PlayStation: no public trophy API. Paste your trophy list with Checklist \u{25b8} \u{2026} \u{25b8} Tick from a list.").small().color(DIM));
+
+                heading(ui, "Inbox (saved guide pages)");
+                ui.label(
+                    RichText::new("Save a guide page into this folder (Ctrl+S in your browser, \"Webpage, HTML only\") and JAGT brings it in: a guide's page updates its checklist, a chapter's page adds that chapter's items. Your ticks are kept. For sites that block JAGT, like Neoseeker.")
+                        .small()
+                        .color(DIM),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(self.inbox_dir.display().to_string()).small().color(YELLOW));
+                    if ui.small_button("Open").clicked() {
+                        let _ = std::fs::create_dir_all(&self.inbox_dir);
+                        let _ = open::that_detached(&self.inbox_dir);
+                    }
+                });
 
                 heading(ui, "Your data");
                 ui.label(RichText::new(self.lib_path.display().to_string()).small().color(YELLOW));
@@ -6203,6 +6491,7 @@ impl App {
         let tidied = self.lib.tidy_backlog(model::now());
         self.autosave(had_input || pumped || tidied);
         self.watch_file(now);
+        self.check_inbox(now);
 
         // Redraw at ~15 fps only while the stars are drifting. Otherwise egui redraws on input, and a
         // 1 s tick keeps autosave and the library-file check going (and status messages expiring).
@@ -6248,6 +6537,8 @@ impl eframe::App for App {
             reader_open: self.reader_open,
             // the search isn't kept: an old one would make the list look empty next time
             backlog: BacklogPrefs { search: String::new(), ..self.backlog_prefs.clone() },
+            // only areas of guides that still exist
+            closed_areas: self.collapsed.iter().filter(|(g, _)| self.lib.games.iter().any(|x| x.guides.iter().any(|y| y.id == *g))).cloned().collect(),
         };
         eframe::set_value(storage, "jagt", &saved);
     }
@@ -8779,13 +9070,13 @@ mod tests {
         let size = Vec2::new(1400.0, 900.0);
         // first look: nothing to compare with, so the page is kept as the baseline
         app.update_checks.insert(50);
-        app.got_update_text(50, Ok("Item A\nItem B\nItem C".into()));
+        app.got_update_text(50, Ok("Item A\nItem B\nItem C".into()), None);
         assert!(app.guide_updates.is_empty() && model::load_page(&app.pages_dir, 50).is_some());
         // unchanged
-        app.got_update_text(50, Ok("Item A\nItem B\nItem C\n".into()));
+        app.got_update_text(50, Ok("Item A\nItem B\nItem C\n".into()), None);
         assert!(app.guide_updates.is_empty());
         // changed: C went, D and E came
-        app.got_update_text(50, Ok("Item A\nItem B\nItem D\nItem E".into()));
+        app.got_update_text(50, Ok("Item A\nItem B\nItem D\nItem E".into()), None);
         let u = &app.guide_updates[0];
         let r = &u.merged.as_ref().unwrap().1;
         assert_eq!((r.kept, r.kept_ticked, r.added.len(), r.gone.len()), (2, 1, 2, 1));
@@ -8799,10 +9090,123 @@ mod tests {
         assert_eq!(model::load_page(&app.pages_dir, 50).unwrap(), "Item A\nItem B\nItem D\nItem E", "the new page is the next baseline");
         // a checklist made some other way: only the page's new lines are shown
         app.lib.games[0].guides.iter_mut().find(|g| g.id == 50).unwrap().import_mode.clear();
-        app.got_update_text(50, Ok("Totally\nDifferent words\nNothing alike\nAt all".into()));
+        app.got_update_text(50, Ok("Totally\nDifferent words\nNothing alike\nAt all".into()), None);
         assert!(app.guide_updates[0].merged.is_none());
         assert!(app.guide_updates[0].lines.contains(&"Different words".to_string()));
         let _ = std::fs::remove_dir_all(&app.pages_dir);
+    }
+
+    const HUB_URL: &str = "https://www.neoseeker.com/game/walkthrough";
+
+    /// A saved contents page with `chapters` chapters on Cai's Path.
+    fn hub_html(chapters: usize) -> String {
+        let mut items = String::new();
+        for c in 1..=chapters {
+            items.push_str(&format!("<li><a href=\"https://www.neoseeker.com/game/walkthrough/Cai_{c}\">Chapter {c} - Part {c}</a></li>\n"));
+        }
+        let mut quests = String::new();
+        for q in 1..=8 {
+            quests.push_str(&format!("<li><a href=\"https://www.neoseeker.com/game/guides/Quest_{q}\">Quest {q}</a></li>\n"));
+        }
+        format!(
+            "<!-- saved from url=(0040){HUB_URL} -->\n<html><head><link rel=\"canonical\" href=\"{HUB_URL}\" /></head><body><article><div class=\"mw-parser-output\">\
+             <p>Walkthrough Part One</p><ul><li>Cai's Path\n<ul>{items}</ul></li></ul><p>Subquests</p><ul>{quests}</ul></div></article></body></html>"
+        )
+    }
+
+    /// Writes a file into the inbox, dated a few seconds back (as if the browser had finished).
+    fn drop_in_inbox(app: &App, name: &str, body: &str) {
+        std::fs::create_dir_all(&app.inbox_dir).unwrap();
+        let p = app.inbox_dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn contents_pages_become_linked_checklists() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let size = Vec2::new(1400.0, 900.0);
+        app.lib.games[0].guides.push(Guide { id: 70, title: "Neoseeker".into(), url: HUB_URL.into(), ..Default::default() });
+        app.active_list = Some(70);
+        let html = hub_html(3);
+        app.bulk = Some((70, online::html_to_text(&html)));
+        app.bulk_html = Some((html.clone(), HUB_URL.into()));
+        app.bulk_links = is_contents_page(&html, HUB_URL, &online::html_to_text(&html));
+        assert!(app.bulk_links, "a page of links reads as a contents page");
+        run(&mut app, &ctx, size, vec![]);
+        let text = drawn_text(&mut app, &ctx, size);
+        assert!(text.contains("Contents page: one item per link (11)"), "{text}");
+        click_text(&mut app, &ctx, size, "Add 11 items");
+        let g = app.lib.games[0].guides.iter().find(|g| g.id == 70).unwrap();
+        assert_eq!(g.import_mode, "links");
+        assert_eq!(g.steps[0].text, "Chapter 1 - Part 1");
+        assert_eq!(g.steps[0].section, "Walkthrough Part One \u{203a} Cai's Path");
+        assert_eq!(g.steps[0].url, "https://www.neoseeker.com/game/walkthrough/Cai_1", "each item opens its own page");
+        let _ = std::fs::remove_dir_all(&app.pages_dir);
+    }
+
+    #[test]
+    fn inbox_brings_in_saved_pages() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let size = Vec2::new(1400.0, 900.0);
+        let html = hub_html(3);
+        let mut steps = contents::steps(&contents::links(&html, HUB_URL));
+        steps[0].done = true;
+        app.lib.games[0].guides.push(Guide { id: 70, title: "Neoseeker".into(), url: HUB_URL.into(), steps, import_mode: "links".into(), ..Default::default() });
+        // the site added chapter 4: save the contents page into the inbox
+        drop_in_inbox(&app, "contents.html", &hub_html(4));
+        app.check_inbox(100.0);
+        assert!(app.inbox_dir.join("done").join("contents.html").exists(), "moved out of the way");
+        let u = &app.guide_updates[0];
+        assert_eq!(u.from, "Inbox: contents.html");
+        let (merged, r) = u.merged.as_ref().unwrap();
+        assert_eq!(r.added, vec!["Chapter 4 - Part 4".to_string()]);
+        assert!(merged[0].done, "ticks kept");
+        run(&mut app, &ctx, size, vec![]);
+        click_text(&mut app, &ctx, size, "Update the checklist");
+        let g = app.lib.games[0].guides.iter().find(|g| g.id == 70).unwrap();
+        assert_eq!(g.steps.len(), 12);
+        // a chapter's own page: its items go under that chapter
+        let chapter = "<html><head><link rel=\"canonical\" href=\"https://www.neoseeker.com/game/walkthrough/Cai_2\" /></head><body><article><p>Battle: Defend the Carriage</p><p>Treasure: Silver Sword</p></article></body></html>";
+        drop_in_inbox(&app, "chapter2.html", chapter);
+        app.check_inbox(200.0);
+        let u = app.guide_updates.iter().find(|u| u.from.contains("chapter2.html")).expect("a chapter update");
+        let (merged, _) = u.merged.as_ref().unwrap();
+        let at = merged.iter().position(|s| s.text == "Chapter 2 - Part 2").unwrap();
+        assert_eq!(merged[at + 1].section, "Walkthrough Part One \u{203a} Cai's Path \u{203a} Chapter 2 - Part 2");
+        assert!(merged[at + 1..].iter().any(|s| s.text.contains("Defend the Carriage")));
+        // re-reading the contents page later keeps those chapter items in place
+        let with_details = merged.clone();
+        let (again, r) = merge_contents(&with_details, contents::steps(&contents::links(&hub_html(4), HUB_URL)));
+        assert!(r.gone.is_empty(), "{:?}", r.gone);
+        assert_eq!(again.len(), with_details.len());
+        // a page that matches nothing is set aside
+        drop_in_inbox(&app, "other.html", "<html><head><link rel=\"canonical\" href=\"https://example.com/x\"></head><body>hi</body></html>");
+        app.check_inbox(300.0);
+        assert!(app.inbox_dir.join("unmatched").join("other.html").exists());
+        let _ = std::fs::remove_dir_all(&app.inbox_dir);
+        let _ = std::fs::remove_dir_all(&app.pages_dir);
+    }
+
+    #[test]
+    fn hidden_areas_and_remembered_folds() {
+        let ctx = egui::Context::default();
+        let saved = Saved { online: false, selected: Some(1), closed_areas: vec![(2, "Area 1 (cleared data, part 2)".into())], ..Default::default() };
+        install(&ctx);
+        let mut app = App::build(&ctx, saved, sample(), std::env::temp_dir().join("jagt-test-does-not-exist").join("library.json"), false, false);
+        assert!(app.collapsed.contains(&(2, "Area 1 (cleared data, part 2)".to_string())), "folds come back");
+        let size = Vec2::new(1400.0, 1600.0);
+        app.view = ViewMode::Checklist;
+        app.lib.games[0].guides[0].hidden_areas = vec!["Area 3 (cleared data, part 2)".into()];
+        let text = drawn_text(&mut app, &ctx, size);
+        assert!(text.contains("1 area hidden:"));
+        assert!(!text.contains("Objective 35: A rather"), "hidden items aren't drawn");
+        // the counter leaves them out: 40 items, 10 hidden
+        let g = &app.lib.games[0].guides[0];
+        assert_eq!(g.steps.iter().filter(|s| g.in_play(s)).count(), 30);
     }
 
     #[test]
