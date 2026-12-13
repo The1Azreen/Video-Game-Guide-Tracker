@@ -93,7 +93,9 @@ If you paste a link that already has `&t=95s` or `#range=A40` in it, JAGT keeps 
   filed away with its ticks and play time, and you choose what stays ticked (trophies you've earned,
   by default). Switch back to an earlier run any time.
 - **Play time**: Continue (or **Start playing**) starts a timer, which shows on the taskbar. Stopping it,
-  or closing JAGT, logs the session. The game shows its total time and, once there's some progress,
+  or closing JAGT, logs the session with what you ticked in it. If the PC sees no keyboard or mouse for
+  15 minutes while it runs, JAGT asks when you're back whether you were playing (a console or controller
+  game) or had stepped away. The game shows its total time and, once there's some progress,
   roughly how long the rest should take at your pace.
 - **Guide text**: the **Guide text** button shows the guide itself beside the checklist, scrolled to
   the item you're on and following you as you tick. It uses the text from Paste/Fetch checklist (or
@@ -106,6 +108,12 @@ If you paste a link that already has `&t=95s` or `#range=A40` in it, JAGT keeps 
   Trophies dashboard lists what's left easiest first.
 - **Dead links**: **Settings ▸ Check every guide link** (or a guide's … menu) finds pages that have
   gone, and gives them an **Archived copy** button (the Wayback Machine).
+- **Previously on…**: open a game you haven't played for two days or more and a recap card shows your
+  note, your last sessions, the last items you ticked and what's next, with **Continue**.
+- **Tick history**: every tick is dated. **Checklist ▸ … ▸ Tick history** lists them day by day (untick
+  from there), and **Backlog ▸ Stats** shows items ticked per week.
+- **Find guides**: the Game window's **Find guides** menu searches PowerPyx, RPG Site, GameFAQs,
+  Neoseeker, wikis, YouTube, PSNProfiles and HowLongToBeat for the game in your browser.
 - **Tags**: label games ("100%", "co-op") in the Game window; tags filter the games list and Find
   searches them.
 - **Backlog** (header icon):

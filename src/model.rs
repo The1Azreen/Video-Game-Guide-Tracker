@@ -202,6 +202,9 @@ pub struct Step {
     /// Achievements: the share of players who have it (from Steam / Xbox), in percent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rarity: Option<f32>,
+    /// When it was ticked (for the tick history and session summaries).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub done_at: Option<i64>,
 }
 
 /// "9/25" → (9, 25). In-game calendars (Fire Emblem, Persona...) are month/day.
@@ -444,6 +447,20 @@ pub struct Game {
     /// How much you want to play it: 0 none, 1 low, 2 medium, 3 high.
     #[serde(skip_serializing_if = "is_zero")]
     pub priority: u8,
+    /// Came from a Steam / Xbox library import (its "added" date is the import, so the stats
+    /// don't count it as a new game).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub imported: bool,
+}
+
+/// One ticked item, for the tick history.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tick {
+    pub guide: u64,
+    pub item: usize,
+    pub text: String,
+    pub section: String,
+    pub at: i64,
 }
 
 fn is_zero(n: &u8) -> bool {
@@ -541,6 +558,22 @@ impl Game {
 
     pub fn touch(&mut self) {
         self.last_played = Some(now());
+    }
+
+    /// Items ticked from `since` on (newest first).
+    pub fn ticks_since(&self, since: i64) -> Vec<Tick> {
+        let mut v: Vec<Tick> = self
+            .guides
+            .iter()
+            .flat_map(|g| {
+                g.steps.iter().enumerate().filter_map(move |(i, s)| {
+                    let at = s.done_at.filter(|t| s.done && *t >= since)?;
+                    Some(Tick { guide: g.id, item: i, text: s.text.clone(), section: s.section.clone(), at })
+                })
+            })
+            .collect();
+        v.sort_by(|a, b| b.at.cmp(&a.at).then(b.item.cmp(&a.item)));
+        v
     }
 
     /// Time played, including a session that's running (as of `at`).
@@ -758,11 +791,57 @@ impl Library {
         keys.reverse();
         keys.into_iter()
             .map(|k| MonthStat {
-                added: self.games.iter().filter(|g| g.added > 0 && key(g.added).as_deref() == Some(k.as_str())).count(),
+                added: self.games.iter().filter(|g| g.added > 0 && !g.imported && key(g.added).as_deref() == Some(k.as_str())).count(),
                 finished: self.games.iter().filter(|g| g.finished.and_then(key).as_deref() == Some(k.as_str())).count(),
                 month: k,
             })
             .collect()
+    }
+
+    /// Dates ticks: compares with `old` (the library before this change) and gives every item
+    /// that has just been ticked a `done_at`, and clears it on items that were unticked. Covers
+    /// every way of ticking (rows, hotkeys, pasted lists, sync...). Returns whether anything changed.
+    pub fn stamp_ticks(&mut self, old: &Library, at: i64) -> bool {
+        let mut changed = false;
+        for g in &mut self.games {
+            let og = old.games.iter().find(|x| x.id == g.id);
+            for gd in &mut g.guides {
+                let ogd = og.and_then(|x| x.guides.iter().find(|y| y.id == gd.id));
+                for (i, s) in gd.steps.iter_mut().enumerate() {
+                    if !s.done {
+                        if s.done_at.take().is_some() {
+                            changed = true;
+                        }
+                        continue;
+                    }
+                    if s.done_at.is_some() {
+                        continue;
+                    }
+                    // ticked just now, unless it was already ticked before (same item, same place)
+                    let was = ogd.and_then(|o| o.steps.get(i).filter(|x| x.text == s.text).or_else(|| o.steps.iter().find(|x| x.text == s.text && x.section == s.section)));
+                    if was.is_none_or(|w| !w.done) {
+                        s.done_at = Some(at);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Items ticked per week, for the last `weeks` weeks up to `at` (oldest first).
+    pub fn ticks_per_week(&self, at: i64, weeks: usize) -> Vec<usize> {
+        let week = 7 * 86_400;
+        let mut out = vec![0; weeks];
+        for s in self.games.iter().flat_map(|g| &g.guides).flat_map(|g| &g.steps) {
+            if let Some(t) = s.done_at.filter(|_| s.done) {
+                let ago = (at - t).max(0) / week;
+                if (ago as usize) < weeks {
+                    out[weeks - 1 - ago as usize] += 1;
+                }
+            }
+        }
+        out
     }
 
     /// The backlog: games marked Backlog (with Paused ones too when `paused`).
@@ -1099,6 +1178,35 @@ mod tests {
         assert_eq!(stats.iter().map(|s| s.month.as_str()).collect::<Vec<_>>(), ["2026-09", "2026-10", "2026-11"]);
         assert_eq!((stats[0].added, stats[2].added, stats[2].finished), (1, 2, 1));
         assert_eq!(lib.backlog(false).len(), 2);
+    }
+
+    #[test]
+    fn ticks_are_dated() {
+        let mut old = Library::default();
+        old.games.push(game_with(3));
+        old.games[0].guides[0].steps[0].done = true; // ticked before history was kept
+        let mut lib = old.clone();
+        lib.games[0].guides[0].steps[1].done = true;
+        assert!(lib.stamp_ticks(&old, 500));
+        let s = &lib.games[0].guides[0].steps;
+        assert_eq!((s[0].done_at, s[1].done_at, s[2].done_at), (None, Some(500), None), "only the new tick is dated");
+        assert!(!lib.stamp_ticks(&lib.clone(), 600), "nothing new");
+        // unticking clears the date; ticking again dates it anew
+        let before = lib.clone();
+        lib.games[0].guides[0].steps[1].done = false;
+        assert!(lib.stamp_ticks(&before, 700));
+        assert_eq!(lib.games[0].guides[0].steps[1].done_at, None);
+        let before = lib.clone();
+        lib.games[0].guides[0].steps[1].done = true;
+        lib.games[0].guides[1].steps[2].done = true;
+        lib.stamp_ticks(&before, 800);
+        let t = lib.games[0].ticks_since(750);
+        assert_eq!(t.iter().map(|x| x.text.as_str()).collect::<Vec<_>>(), ["trophy 2", "chapter 1"]);
+        assert_eq!(lib.ticks_per_week(800 + 7 * 86_400, 3), vec![0, 2, 0]);
+        // imported games don't count as added
+        lib.games[0].imported = true;
+        lib.games[0].added = 800;
+        assert_eq!(lib.month_stats(800, 1)[0].added, 0);
     }
 
     #[test]

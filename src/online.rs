@@ -44,19 +44,44 @@ pub enum Done {
 
 pub struct Online {
     tx: Sender<Job>,
+    /// Box art lookups: done only when nothing else is waiting, so scrolling a wall of covers
+    /// never holds up a title lookup or an achievement sync.
+    tx_low: Sender<Job>,
     pub rx: Receiver<Done>,
+}
+
+/// The next job: anything waiting on the normal queue first, then the low-priority one.
+/// None once the app has gone.
+fn next_job(jobs: &Receiver<Job>, low: &Receiver<Job>) -> Option<Job> {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+    loop {
+        match jobs.try_recv() {
+            Ok(j) => return Some(j),
+            Err(TryRecvError::Disconnected) => return None,
+            Err(TryRecvError::Empty) => {}
+        }
+        if let Ok(j) = low.try_recv() {
+            return Some(j);
+        }
+        match jobs.recv_timeout(Duration::from_millis(150)) {
+            Ok(j) => return Some(j),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 impl Online {
     pub fn new(ctx: egui::Context) -> Self {
         let (tx, jobs) = channel::<Job>();
+        let (tx_low, low) = channel::<Job>();
         let (done, rx) = channel();
         std::thread::spawn(move || {
             let agent = ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(10))
                 .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) JAGT/0.1")
                 .build();
-            for job in jobs {
+            while let Some(job) = next_job(&jobs, &low) {
                 let result = match job {
                     Job::Title { game, guide, url } => Done::Title { game, guide, title: fetch_title(&agent, &url) },
                     Job::Favicon { host } => {
@@ -106,11 +131,16 @@ impl Online {
                 ctx.request_repaint();
             }
         });
-        Online { tx, rx }
+        Online { tx, tx_low, rx }
     }
 
     pub fn send(&self, job: Job) {
         let _ = self.tx.send(job);
+    }
+
+    /// For jobs that can wait (box art).
+    pub fn send_low(&self, job: Job) {
+        let _ = self.tx_low.send(job);
     }
 }
 
@@ -522,6 +552,20 @@ mod tests {
 #[cfg(test)]
 mod link_tests {
     use super::*;
+
+    #[test]
+    fn normal_jobs_go_before_box_art() {
+        let (tx, jobs) = channel::<Job>();
+        let (tx_low, low) = channel::<Job>();
+        for g in 0..3 {
+            tx_low.send(Job::Cover { game: g, title: String::new(), file: None, allow_net: false }).unwrap();
+        }
+        tx.send(Job::Favicon { host: "a".into() }).unwrap();
+        assert!(matches!(next_job(&jobs, &low), Some(Job::Favicon { .. })), "waiting normal job first");
+        assert!(matches!(next_job(&jobs, &low), Some(Job::Cover { game: 0, .. })));
+        drop(tx);
+        assert!(next_job(&jobs, &low).is_none(), "the app is gone: stop");
+    }
 
     #[test]
     fn dead_link_verdicts() {

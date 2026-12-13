@@ -31,6 +31,12 @@ Rust + egui 0.31 desktop app. UI in `src/app.rs`, data model in `src/model.rs`, 
 - The Backlog Games tab (`games_tab`) caches its rows (`backlog_rows`) keyed by the filters, so a list
   sorted by length doesn't reorder while you edit a length; Refresh bumps `backlog_epoch`. Table and covers
   draw only the lines on screen. `cargo test --release bench_backlog -- --ignored --nocapture` times 1000 games.
+- The header puts its buttons beside the icons only when last frame's width (`header_right_w`) fits, else
+  on a row of their own; `header_buttons_never_cover_the_icons` checks 900-2560 px.
+- Box art lookups go on `Online::send_low`, behind everything else; the explorer and covers grid ask
+  only for tiles on screen.
+- Ticks are dated in `autosave` by diffing with the last snapshot (`Library::stamp_ticks`), so every way
+  of ticking gets a `done_at` without each path doing it.
 - Benchmark on a copy of a real library:
   `JAGT_BENCH_LIB=path/to/copy.json cargo test --release bench_frames -- --ignored --nocapture`
 

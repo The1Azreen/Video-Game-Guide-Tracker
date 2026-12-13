@@ -265,7 +265,7 @@ pub struct App {
     /// System-wide hotkeys (None in tests, or if Windows refused them).
     hotkeys: Option<Hotkeys>,
     /// What the hotkey ticked, newest last, for its undo: (game, guide, item).
-    hotkey_ticks: Vec<(u64, u64, usize)>,
+    hotkey_ticks: Vec<(u64, u64, usize, String)>,
     tag_filter: Option<String>,
     new_tag: String,
     /// "New run" window: (game, name, guides to keep ticked, keep achievements).
@@ -314,6 +314,16 @@ pub struct App {
     backlog_closed: HashSet<String>,
     bulk_tag: String,
     up_next_find: String,
+    /// Width the header's buttons took last frame (to decide whether they fit beside the icons).
+    header_right_w: f32,
+    /// Away from the PC with the timer running: since when; and the question to ask on return
+    /// (game, left at, back at).
+    away_since: Option<i64>,
+    away_prompt: Option<(u64, i64, i64)>,
+    /// Recap cards closed this run.
+    recap_closed: HashSet<u64>,
+    /// The tick history window, for this game.
+    history_window: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -474,18 +484,19 @@ enum BRow {
 }
 
 /// The games that pass the filters, sorted (ties broken by title, then id, so the order is stable).
+/// Whether a game passes the Games tab's filters (`q` is the search, lower case).
+fn backlog_match(g: &Game, f: &BacklogPrefs, q: &str) -> bool {
+    (f.statuses.is_empty() || f.statuses.contains(&g.status))
+        && (f.length == LenBucket::Any || LenBucket::of(g.length_hours) == f.length)
+        && f.platform.as_ref().is_none_or(|p| platform_name(&g.platform).eq_ignore_ascii_case(p))
+        && f.tag.as_ref().is_none_or(|t| g.tags.contains(t))
+        && g.priority >= f.min_priority
+        && (q.is_empty() || g.title.to_lowercase().contains(q) || g.platform.to_lowercase().contains(q) || g.tags.iter().any(|t| t.to_lowercase().contains(q)))
+}
+
 fn backlog_games(lib: &Library, f: &BacklogPrefs, at: i64) -> Vec<u64> {
     let q = f.search.trim().to_lowercase();
-    let mut v: Vec<&Game> = lib
-        .games
-        .iter()
-        .filter(|g| f.statuses.is_empty() || f.statuses.contains(&g.status))
-        .filter(|g| f.length == LenBucket::Any || LenBucket::of(g.length_hours) == f.length)
-        .filter(|g| f.platform.as_ref().is_none_or(|p| platform_name(&g.platform).eq_ignore_ascii_case(p)))
-        .filter(|g| f.tag.as_ref().is_none_or(|t| g.tags.contains(t)))
-        .filter(|g| g.priority >= f.min_priority)
-        .filter(|g| q.is_empty() || g.title.to_lowercase().contains(&q) || g.platform.to_lowercase().contains(&q) || g.tags.iter().any(|t| t.to_lowercase().contains(&q)))
-        .collect();
+    let mut v: Vec<&Game> = lib.games.iter().filter(|g| backlog_match(g, f, &q)).collect();
     let title = |g: &Game| g.title.to_lowercase();
     v.sort_by(|a, b| {
         let o = match f.sort {
@@ -753,6 +764,11 @@ impl App {
             backlog_closed: HashSet::new(),
             bulk_tag: String::new(),
             up_next_find: String::new(),
+            header_right_w: 640.0,
+            away_since: None,
+            away_prompt: None,
+            recap_closed: HashSet::new(),
+            history_window: None,
         };
         // A session left running by a crash: keep it if it's plausible, else drop it.
         let at = model::now();
@@ -937,13 +953,94 @@ impl App {
 
     /// Stops a game's play timer and logs the session.
     fn stop_playing(&mut self, gid: u64) {
+        self.stop_playing_at(gid, model::now());
+    }
+
+    /// Stops a game's play timer as of `end`, and logs the session with what was ticked in it.
+    fn stop_playing_at(&mut self, gid: u64, end: i64) {
         let Some(g) = self.lib.game_mut(gid) else { return };
-        if let Some(secs) = g.stop_session(model::now()) {
-            if secs >= 60 {
-                g.log.push(LogEntry { at: model::now(), text: format!("Played {}", model::fmt_duration(secs)) });
+        let start = g.session_start;
+        if let Some(secs) = g.stop_session(end) {
+            let ticks = start.map(|s| g.ticks_since(s)).unwrap_or_default();
+            let text = session_summary(secs, &ticks);
+            if secs >= 60 || !ticks.is_empty() {
+                g.log.push(LogEntry { at: model::now(), text });
             }
             let msg = format!("Stopped the timer: {} this session", model::fmt_duration(secs));
             self.set_status(msg);
+        }
+    }
+
+    /// Follows how long the PC has had no keyboard or mouse input. After 15 minutes away with
+    /// the play timer running, coming back asks whether that time was play (a console game) or not.
+    fn note_idle(&mut self, idle: u64, now: i64) {
+        const AWAY: u64 = 15 * 60;
+        let Some((gid, start)) = self.playing().and_then(|g| Some((g.id, g.session_start?))) else {
+            self.away_since = None;
+            return;
+        };
+        if idle >= AWAY {
+            if self.away_since.is_none() {
+                self.away_since = Some((now - idle as i64).max(start));
+            }
+        } else if idle < 60 {
+            if let Some(since) = self.away_since.take() {
+                if self.away_prompt.is_none() {
+                    self.away_prompt = Some((gid, since, now - idle as i64));
+                }
+            }
+        }
+    }
+
+    /// "You were away": keep the time, or stop the timer when you left.
+    fn away_window(&mut self, ctx: &egui::Context) {
+        let Some((gid, since, back)) = self.away_prompt else { return };
+        let Some(title) = self.lib.games.iter().find(|g| g.id == gid && g.session_start.is_some()).map(|g| g.title.clone()) else {
+            self.away_prompt = None;
+            return;
+        };
+        let clock = |t: i64| {
+            use chrono::TimeZone;
+            chrono::Local.timestamp_opt(t, 0).single().map(|d| d.format("%H:%M").to_string()).unwrap_or_default()
+        };
+        let mut choice = 0;
+        egui::Window::new(RichText::new("Were you playing?").font(bold(18.0)))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(440.0)
+            .pivot(Align2::CENTER_CENTER)
+            .default_pos(ctx.screen_rect().center())
+            .show(ctx, |ui| {
+                ui.label(RichText::new(format!(
+                    "The PC had no input from {} to {} ({}) while the timer for {title} was running.",
+                    clock(since),
+                    clock(back),
+                    model::fmt_duration((back - since).max(0) as u64)
+                )));
+                ui.label(RichText::new("Playing on a console or with a controller counts; say if you stepped away.").small().color(DIM));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(RichText::new("I was playing: keep it").color(GREEN)).clicked() {
+                        choice = 1;
+                    }
+                    if ui.button(format!("I stopped at {}", clock(since))).on_hover_text("Stop the timer at that time").clicked() {
+                        choice = 2;
+                    }
+                    if ui.button("Stopped then, playing again now").on_hover_text("Stop it at that time and start a new session now").clicked() {
+                        choice = 3;
+                    }
+                });
+            });
+        match choice {
+            1 => self.away_prompt = None,
+            2 | 3 => {
+                self.stop_playing_at(gid, since);
+                if choice == 3 {
+                    self.start_playing(gid);
+                }
+                self.away_prompt = None;
+            }
+            _ => {}
         }
     }
 
@@ -976,21 +1073,23 @@ impl App {
         guide.follow_checklist(today);
         game.last_guide = Some(lid);
         game.touch();
-        self.hotkey_ticks.push((gid, lid, i));
+        self.hotkey_ticks.push((gid, lid, i, text.clone()));
         self.set_status(format!("Ticked {text}"));
         Some(text)
     }
 
     /// Unticks what `tick_next` last ticked.
     fn untick_last(&mut self) {
-        let Some((gid, lid, i)) = self.hotkey_ticks.pop() else {
+        let Some((gid, lid, i, text)) = self.hotkey_ticks.pop() else {
             self.set_status("Nothing to untick");
             return;
         };
         let Some(game) = self.lib.game_mut(gid) else { return };
         let today = game.today();
         let Some(guide) = game.guides.iter_mut().find(|g| g.id == lid) else { return };
-        if let Some(s) = guide.steps.get_mut(i) {
+        // the item may have moved since (reordered, or one above it deleted): find it by name
+        let at = if guide.steps.get(i).is_some_and(|s| s.text == text) { Some(i) } else { guide.steps.iter().position(|s| s.text == text && s.done) };
+        if let Some(s) = at.and_then(|i| guide.steps.get_mut(i)) {
             s.done = false;
             let text = s.text.clone();
             guide.follow_checklist(today);
@@ -1215,7 +1314,8 @@ impl App {
         }
         let file = (!g.cover.is_empty()).then(|| PathBuf::from(&g.cover));
         self.covers.insert(game, Fav::Loading);
-        self.online.send(Job::Cover { game, title: g.title.clone(), file, allow_net: self.online_on });
+        // box art can wait: it goes behind title lookups and syncs
+        self.online.send_low(Job::Cover { game, title: g.title.clone(), file, allow_net: self.online_on });
     }
 
     fn cover_of(&self, game: u64) -> Option<(egui::TextureId, Vec2)> {
@@ -1244,8 +1344,12 @@ impl App {
     fn autosave(&mut self, check: bool) {
         let now = self.time();
         if check {
-            let h = hash_lib(&self.lib);
+            let mut h = hash_lib(&self.lib);
             if h != self.last_hash {
+                // date whatever was just ticked (for the tick history), however it was ticked
+                if self.lib.stamp_ticks(&self.snapshot, model::now()) {
+                    h = hash_lib(&self.lib);
+                }
                 // The first change after a pause starts a new undo step (typing a note is one
                 // step, not one per letter).
                 if now - self.changed_at > 1.0 {
@@ -1347,19 +1451,25 @@ impl App {
     // Header
 
     fn header(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        // The buttons go on the right when there's room, else on a row of their own (they used to
+        // draw over the icons on windows narrower than ~1800 px).
+        let wide = ui.available_width() >= 1350.0;
+        let mut inline = false;
+        ui.horizontal_wrapped(|ui| {
             ui.add_space(6.0);
             let (r, _) = ui.allocate_exact_size(Vec2::new(150.0, 52.0), Sense::hover());
             let p = ui.painter();
             p.text(r.left_center() + Vec2::new(3.0, 3.0), Align2::LEFT_CENTER, "JAGT", bold(48.0), MAGENTA);
             glow_text(p, r.left_center(), Align2::LEFT_CENTER, "JAGT", bold(48.0), MAGENTA);
             p.text(r.left_center(), Align2::LEFT_CENTER, "JAGT", bold(48.0), YELLOW);
-            ui.vertical(|ui| {
-                ui.add_space(10.0);
-                ui.label(RichText::new("Just Another").color(TEAL));
-                ui.label(RichText::new("Guide Tracker").color(TEAL));
-            });
-            ui.add_space(18.0);
+            if wide {
+                ui.vertical(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Just Another").color(TEAL));
+                    ui.label(RichText::new("Guide Tracker").color(TEAL));
+                });
+            }
+            ui.add_space(if wide { 18.0 } else { 6.0 });
 
             let filters: [Option<Status>; 6] = [None, Some(Status::Playing), Some(Status::Backlog), Some(Status::Paused), Some(Status::Completed), Some(Status::Dropped)];
             for f in filters {
@@ -1417,52 +1527,101 @@ impl App {
                 .response
                 .on_hover_text("Which windows get the space: all of them, or just one (Esc goes back to all)");
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(8.0);
-                let online = ui
-                    .selectable_label(self.online_on, if self.online_on { "Online: on" } else { "Online: off" })
-                    .on_hover_text("Look up guide titles and site icons online.\nOff: nothing leaves your PC (cached icons still show).");
-                if online.clicked() {
-                    self.online_on = !self.online_on;
-                    if self.online_on {
-                        self.favicons.retain(|_, f| !matches!(f, Fav::Missing));
-                        self.covers.retain(|_, f| !matches!(f, Fav::Missing));
-                    }
-                }
-                if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo")).on_hover_text("Ctrl+Y").clicked() {
-                    self.undo_redo(false);
-                }
-                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo")).on_hover_text("Ctrl+Z").clicked() {
-                    self.undo_redo(true);
-                }
-                if ui.add(egui::Button::new("Settings").selected(self.show_settings)).clicked() {
-                    self.show_settings = !self.show_settings;
-                }
-                let has_game = self.selected.is_some();
-                if ui
-                    .add_enabled(has_game, egui::Button::new("Add folder"))
-                    .on_hover_text("Add every guide file in a folder to this game")
-                    .on_disabled_hover_text("Pick a game first")
-                    .clicked()
-                {
-                    self.pick_folder();
-                }
-                if ui
-                    .add_enabled(has_game, egui::Button::new("Add files"))
-                    .on_hover_text("Add guide files from your PC to this game: PDFs, saved pages, spreadsheets, maps...\nYou can also drop files or folders onto the window.")
-                    .on_disabled_hover_text("Pick a game first")
-                    .clicked()
-                {
-                    self.pick_files();
-                }
-                if ui.button("Find").on_hover_text("Search every game, guide and checklist (Ctrl+F)").clicked() {
-                    self.search_all = Some(String::new());
-                }
-                if ui.button("+ Add game").on_hover_text("Ctrl+N").clicked() {
-                    self.add_game = Some(NewGame { title: String::new(), platform: String::new(), status: Status::Playing, focus: true });
-                }
-            });
+            let room = ui.available_size_before_wrap().x;
+            if room >= self.header_right_w + 12.0 {
+                inline = true;
+                ui.allocate_ui_with_layout(Vec2::new(room, 56.0), Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    self.header_right_w = self.header_buttons(ui, true) + 8.0;
+                });
+            }
         });
+        if !inline {
+            ui.horizontal_wrapped(|ui| {
+                self.header_right_w = self.header_buttons(ui, false);
+            });
+        }
+    }
+
+    /// The header's buttons, right to left (`rtl`) or left to right. Returns the width they took.
+    fn header_buttons(&mut self, ui: &mut Ui, rtl: bool) -> f32 {
+        let gap = ui.spacing().item_spacing.x;
+        let mut used = 0.0;
+        let order: [u8; 8] = if rtl { [0, 1, 2, 3, 4, 5, 6, 7] } else { [7, 6, 5, 4, 3, 2, 1, 0] };
+        for k in order {
+            let r = match k {
+                0 => {
+                    let online = ui
+                        .selectable_label(self.online_on, if self.online_on { "Online: on" } else { "Online: off" })
+                        .on_hover_text("Look up guide titles and site icons online.\nOff: nothing leaves your PC (cached icons still show).");
+                    if online.clicked() {
+                        self.online_on = !self.online_on;
+                        if self.online_on {
+                            self.favicons.retain(|_, f| !matches!(f, Fav::Missing));
+                            self.covers.retain(|_, f| !matches!(f, Fav::Missing));
+                        }
+                    }
+                    online
+                }
+                1 => {
+                    let r = ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo")).on_hover_text("Ctrl+Y");
+                    if r.clicked() {
+                        self.undo_redo(false);
+                    }
+                    r
+                }
+                2 => {
+                    let r = ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo")).on_hover_text("Ctrl+Z");
+                    if r.clicked() {
+                        self.undo_redo(true);
+                    }
+                    r
+                }
+                3 => {
+                    let r = ui.add(egui::Button::new("Settings").selected(self.show_settings));
+                    if r.clicked() {
+                        self.show_settings = !self.show_settings;
+                    }
+                    r
+                }
+                4 => {
+                    let r = ui
+                        .add_enabled(self.selected.is_some(), egui::Button::new("Add folder"))
+                        .on_hover_text("Add every guide file in a folder to this game")
+                        .on_disabled_hover_text("Pick a game first");
+                    if r.clicked() {
+                        self.pick_folder();
+                    }
+                    r
+                }
+                5 => {
+                    let r = ui
+                        .add_enabled(self.selected.is_some(), egui::Button::new("Add files"))
+                        .on_hover_text("Add guide files from your PC to this game: PDFs, saved pages, spreadsheets, maps...\nYou can also drop files or folders onto the window.")
+                        .on_disabled_hover_text("Pick a game first");
+                    if r.clicked() {
+                        self.pick_files();
+                    }
+                    r
+                }
+                6 => {
+                    let r = ui.button("Find").on_hover_text("Search every game, guide and checklist (Ctrl+F)");
+                    if r.clicked() {
+                        self.search_all = Some(String::new());
+                    }
+                    r
+                }
+                _ => {
+                    let r = ui.button("+ Add game").on_hover_text("Ctrl+N");
+                    if r.clicked() {
+                        self.add_game = Some(NewGame { title: String::new(), platform: String::new(), status: Status::Playing, focus: true });
+                    }
+                    r
+                }
+            };
+            used += r.rect.width() + gap;
+        }
+        used
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1612,6 +1771,7 @@ impl App {
     // Selected game (centre)
 
     fn game_header(&mut self, ui: &mut Ui, gid: u64) {
+        self.recap_card(ui, gid);
         let now = self.time();
         let mut delete = false;
         let mut sync = false;
@@ -1692,6 +1852,10 @@ impl App {
                 if ui.button("Sync achievements\u{2026}").on_hover_text("Tick earned achievements from Steam or Xbox").clicked() {
                     sync = true;
                 }
+                let (title, platform) = (g.title.clone(), g.platform.clone());
+                ui.menu_button("Find guides \u{25be}", |ui| find_guides_menu(ui, &title, &platform))
+                    .response
+                    .on_hover_text("Search guide sites for this game in your browser. Copy a guide's link, then Ctrl+V here to add it.");
             });
         });
         ui.add_space(2.0);
@@ -1903,6 +2067,9 @@ impl App {
                 ui.label(RichText::new("No guides yet").color(TEAL));
                 ui.label(RichText::new("Paste a link above, or press Ctrl+V anywhere with a link copied.").small().color(DIM));
                 ui.label(RichText::new("YouTube remembers your time, Google Sheets your row, and web pages a heading to jump back to.").small().color(DIM));
+                ui.add_space(6.0);
+                let (title, platform) = (game.title.clone(), game.platform.clone());
+                ui.menu_button(RichText::new("Find guides for this game \u{25be}").font(bold(16.0)), |ui| find_guides_menu(ui, &title, &platform));
             });
             ui.allocate_space(ui.available_size());
             return;
@@ -2066,6 +2233,10 @@ impl App {
                         .changed()
                     {
                         toggle_guard = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Tick history\u{2026}").on_hover_text("What you ticked and when, newest first").clicked() {
+                        self.history_window = Some(gid);
                         ui.close_menu();
                     }
                     if ui.button("Untick everything").clicked() {
@@ -2653,7 +2824,8 @@ impl App {
 
         // ---- what's in this folder
         let ids = self.sorted_ids();
-        let games: Vec<&Game> = ids.iter().filter_map(|id| self.lib.games.iter().find(|g| g.id == *id)).collect();
+        let by_id: HashMap<u64, &Game> = self.lib.games.iter().map(|g| (g.id, g)).collect();
+        let games: Vec<&Game> = ids.iter().filter_map(|id| by_id.get(id).copied()).collect();
         let (folders, game_ids) = match explorer_children(&games, &self.ex_path) {
             Some(c) => c,
             None => {
@@ -2665,13 +2837,13 @@ impl App {
         let folder_tiles: Vec<(String, usize, Vec<Color32>)> = folders
             .iter()
             .map(|(name, ids)| {
-                let peek = ids.iter().filter_map(|id| games.iter().find(|g| g.id == *id)).map(|g| platform_color(&g.platform)).collect();
+                let peek = ids.iter().take(4).filter_map(|id| by_id.get(id)).map(|g| platform_color(&g.platform)).collect();
                 (name.clone(), ids.len(), peek)
             })
             .collect();
         let tiles: Vec<GameTile> = game_ids
             .iter()
-            .filter_map(|id| games.iter().find(|g| g.id == *id))
+            .filter_map(|id| by_id.get(id))
             .map(|g| GameTile {
                 id: g.id,
                 title: g.title.clone(),
@@ -2684,10 +2856,13 @@ impl App {
             })
             .collect();
         drop(games);
-        for t in &tiles {
-            self.want_favicon(&t.host.clone());
-            self.want_cover(t.id);
+        drop(by_id);
+        // site icons are few; box art is asked for only for the tiles on screen (below)
+        let hosts: HashSet<String> = tiles.iter().map(|t| t.host.clone()).collect();
+        for h in hosts {
+            self.want_favicon(&h);
         }
+        let mut on_screen: Vec<u64> = Vec::new();
         let boxart: Vec<Option<(egui::TextureId, Vec2)>> = tiles.iter().map(|t| self.cover_of(t.id)).collect();
         let covers: Vec<Option<egui::TextureId>> = tiles
             .iter()
@@ -2759,6 +2934,9 @@ impl App {
                         for ((t, cover), art) in tiles.iter().zip(&covers).zip(&boxart) {
                             let item = ExplorerItem::Game(t.id);
                             let r = game_tile(ui, t, *cover, *art, sel.as_ref() == Some(&item));
+                            if ui.is_rect_visible(r.rect) {
+                                on_screen.push(t.id);
+                            }
                             if r.double_clicked() {
                                 open_item = Some(item);
                             } else if r.clicked() {
@@ -2805,6 +2983,9 @@ impl App {
                 }
             }
         });
+        for id in on_screen {
+            self.want_cover(id);
+        }
 
         // ---- status bar, like Explorer's
         ui.separator();
@@ -3550,6 +3731,145 @@ impl App {
         }
     }
 
+    /// "Previously on…": shown at the top of a game you haven't played for two days or more.
+    fn recap_card(&mut self, ui: &mut Ui, gid: u64) {
+        let now = model::now();
+        let Some(g) = self.lib.games.iter().find(|g| g.id == gid) else { return };
+        let Some(last) = g.last_played else { return };
+        if now - last < 2 * 86_400 || g.session_start.is_some() || self.recap_closed.contains(&gid) {
+            return;
+        }
+        let days = (now - last) / 86_400;
+        let log: Vec<String> = g.log.iter().rev().take(2).map(|e| format!("{}: {}", model::date(e.at), e.text)).collect();
+        let ticks = g.ticks_since(0);
+        let note: String = g.resume_note.lines().filter(|l| !l.trim().is_empty()).take(3).collect::<Vec<_>>().join("\n");
+        let next = g.continue_guide().and_then(|gd| {
+            let i = gd.next_index(g.today())?;
+            let s = &gd.steps[i];
+            Some(if s.section.is_empty() { s.text.clone() } else { format!("{} ({})", s.text, s.section) })
+        });
+        let mut act = 0;
+        egui::Frame::new().fill(CARD_BG).stroke(Stroke::new(2.0f32, MAGENTA)).corner_radius(3).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Previously on\u{2026}").font(bold(18.0)).color(MAGENTA));
+                ui.label(RichText::new(format!("last played {} ({})", if days == 1 { "yesterday".to_string() } else { format!("{days} days ago") }, model::date(last))).color(DIM));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("\u{d7}").on_hover_text("Close the recap").clicked() {
+                        act = 3;
+                    }
+                    if ui.small_button("Tick history").clicked() {
+                        act = 2;
+                    }
+                    if ui.button(RichText::new("\u{25b6} Continue").color(YELLOW)).on_hover_text("Reopen the guide at your spot and start the timer").clicked() {
+                        act = 1;
+                    }
+                });
+            });
+            if !note.is_empty() {
+                ui.label(RichText::new(format!("Where you left off: {note}")).color(YELLOW));
+            }
+            for l in &log {
+                ui.add(egui::Label::new(RichText::new(l).small().color(WHITE)).truncate());
+            }
+            if !ticks.is_empty() {
+                let names: Vec<String> = ticks.iter().take(5).map(|t| t.text.clone()).collect();
+                ui.add(egui::Label::new(RichText::new(format!("Last ticked: {}", names.join(" \u{b7} "))).small().color(TEAL)).truncate());
+            }
+            if let Some(n) = next {
+                ui.label(RichText::new(format!("Next: {n}")).color(GREEN));
+            }
+        });
+        ui.add_space(6.0);
+        match act {
+            1 => {
+                self.recap_closed.insert(gid);
+                self.continue_game();
+            }
+            2 => self.history_window = Some(gid),
+            3 => {
+                self.recap_closed.insert(gid);
+            }
+            _ => {}
+        }
+    }
+
+    /// Tick history: what was ticked when, newest first, a day at a time. Untick from here too.
+    fn history_window(&mut self, ctx: &egui::Context) {
+        let Some(gid) = self.history_window else { return };
+        let Some(g) = self.lib.games.iter().find(|g| g.id == gid) else {
+            self.history_window = None;
+            return;
+        };
+        let ticks = g.ticks_since(0);
+        let title = g.title.clone();
+        let guides: HashMap<u64, String> = g.guides.iter().map(|x| (x.id, x.title.clone())).collect();
+        let multi = g.guides.iter().filter(|x| !x.steps.is_empty()).count() > 1;
+        let mut open = true;
+        let mut untick: Option<(u64, usize, String)> = None;
+        egui::Window::new(RichText::new(format!("Tick history \u{2014} {title}")).font(bold(18.0)))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(520.0)
+            .default_height(480.0)
+            .pivot(Align2::CENTER_CENTER)
+            .default_pos(ctx.screen_rect().center())
+            .show(ctx, |ui| {
+                if ticks.is_empty() {
+                    ui.label(RichText::new("Nothing ticked yet since the history started. Ticks are dated from now on.").color(DIM));
+                    return;
+                }
+                ui.label(RichText::new(format!("{} items ticked", ticks.len())).color(TEAL));
+                egui::ScrollArea::vertical().id_salt(("history", gid)).max_height(440.0).show(ui, |ui| {
+                    let mut day = String::new();
+                    for t in ticks.iter().take(500) {
+                        let d = model::date(t.at);
+                        if d != day {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(&d).font(bold(15.0)).color(YELLOW));
+                            day = d;
+                        }
+                        ui.horizontal(|ui| {
+                            use chrono::TimeZone;
+                            let time = chrono::Local.timestamp_opt(t.at, 0).single().map(|x| x.format("%H:%M").to_string()).unwrap_or_default();
+                            ui.label(RichText::new(time).small().color(DIM));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Untick").clicked() {
+                                    untick = Some((t.guide, t.item, t.text.clone()));
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(&t.text).color(WHITE)).truncate());
+                                    let mut place = t.section.clone();
+                                    if multi {
+                                        let gt = guides.get(&t.guide).cloned().unwrap_or_default();
+                                        place = if place.is_empty() { gt } else { format!("{gt} \u{203a} {place}") };
+                                    }
+                                    if !place.is_empty() {
+                                        ui.add(egui::Label::new(RichText::new(place).small().color(DIM)).truncate());
+                                    }
+                                });
+                            });
+                        });
+                    }
+                });
+            });
+        if let Some((lid, i, text)) = untick {
+            if let Some(g) = self.lib.game_mut(gid) {
+                let today = g.today();
+                if let Some(gd) = g.guides.iter_mut().find(|x| x.id == lid) {
+                    if let Some(s) = gd.steps.get_mut(i).filter(|s| s.text == text) {
+                        s.done = false;
+                        gd.follow_checklist(today);
+                    }
+                }
+            }
+            self.set_status(format!("Unticked {text}"));
+        }
+        if !open {
+            self.history_window = None;
+        }
+    }
+
     /// Backlog dashboard: Up Next, Pick for me, Stats and Import.
     fn backlog_view(&mut self, ui: &mut Ui) {
         let backlog = self.lib.backlog(false);
@@ -3826,6 +4146,13 @@ impl App {
             ui.label(RichText::new(s).color(TEAL));
             if !shown.is_empty() && ui.small_button("Select all").clicked() {
                 self.backlog_sel.extend(shown.iter().copied());
+            }
+            // games edited out of the filters stay put until Refresh: say so
+            let by_id: HashMap<u64, &Game> = self.lib.games.iter().map(|g| (g.id, g)).collect();
+            let q = self.backlog_prefs.search.trim().to_lowercase();
+            let stale = shown.iter().filter(|id| by_id.get(id).is_none_or(|g| !backlog_match(g, &self.backlog_prefs, &q))).count();
+            if stale > 0 && ui.button(RichText::new(format!("{stale} no longer match \u{2014} Refresh")).color(YELLOW)).clicked() {
+                self.backlog_epoch += 1;
             }
         });
 
@@ -4306,6 +4633,24 @@ impl App {
     }
 
     fn stats_tab(&mut self, ui: &mut Ui) {
+        // ticks per week (the tick history)
+        let weeks = self.lib.ticks_per_week(model::now(), 12);
+        let this_week = weeks.last().copied().unwrap_or(0);
+        let last_week = weeks.get(weeks.len().wrapping_sub(2)).copied().unwrap_or(0);
+        ui.label(RichText::new(format!("Checklist items ticked: {this_week} this week, {last_week} last week")).font(bold(16.0)).color(WHITE));
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(520.0), 70.0), Sense::hover());
+        let top = weeks.iter().copied().max().unwrap_or(0).max(1) as f32;
+        let slot = rect.width() / weeks.len().max(1) as f32;
+        for (i, n) in weeks.iter().enumerate() {
+            let h = *n as f32 / top * (rect.height() - 14.0);
+            let r = Rect::from_min_max(Pos2::new(rect.left() + slot * i as f32 + 2.0, rect.bottom() - 12.0 - h), Pos2::new(rect.left() + slot * (i as f32 + 1.0) - 2.0, rect.bottom() - 12.0));
+            if *n > 0 {
+                ui.painter().rect_filled(r, 1.0, if i + 1 == weeks.len() { MAGENTA } else { YELLOW });
+            }
+        }
+        ui.painter().text(rect.left_bottom(), Align2::LEFT_BOTTOM, "12 weeks ago", pixel(12.0), DIM);
+        ui.painter().text(rect.right_bottom(), Align2::RIGHT_BOTTOM, "this week", pixel(12.0), DIM);
+        ui.add_space(10.0);
         let stats = self.lib.month_stats(model::now(), 12);
         let added: usize = stats.iter().map(|s| s.added).sum();
         let finished: usize = stats.iter().map(|s| s.finished).sum();
@@ -4358,7 +4703,7 @@ impl App {
             ))
             .color(TEAL),
         );
-        ui.label(RichText::new("Finish dates are kept from now on; games completed earlier count from when you last played them.").small().color(DIM));
+        ui.label(RichText::new("Finish dates are kept from now on; games completed earlier count from when you last played them. Games brought in by a library import aren't counted as added.").small().color(DIM));
     }
 
     fn import_tab(&mut self, ui: &mut Ui) {
@@ -4457,7 +4802,7 @@ impl App {
         let mut added = 0;
         for r in rows.iter().filter(|r| r.take) {
             let id = self.lib.new_id();
-            let mut g = Game { id, title: r.game.name.clone(), platform: r.game.platform.clone(), status: r.status, added: at, play_secs: r.game.minutes.unwrap_or(0) * 60, ..Default::default() };
+            let mut g = Game { id, title: r.game.name.clone(), platform: r.game.platform.clone(), status: r.status, added: at, imported: true, play_secs: r.game.minutes.unwrap_or(0) * 60, ..Default::default() };
             match source {
                 Source::Steam => g.steam_app = r.game.id.clone(),
                 Source::Xbox => g.xbox_title = r.game.id.clone(),
@@ -5490,6 +5835,14 @@ impl App {
         self.sync_window(ctx);
         self.run_window(ctx);
         self.note_window(ctx);
+        self.history_window(ctx);
+        self.away_window(ctx);
+        // away from the PC with the timer running (real app only: tests have no hotkeys)
+        if self.hotkeys.is_some() {
+            if let Some(idle) = hotkeys::idle_secs() {
+                self.note_idle(idle, model::now());
+            }
+        }
         self.settings_window(ctx);
         self.mini_window(ctx);
         let tidied = self.lib.tidy_backlog(model::now());
@@ -5538,7 +5891,8 @@ impl eframe::App for App {
             mini_open: self.mini_open,
             tag_filter: self.tag_filter.clone(),
             reader_open: self.reader_open,
-            backlog: self.backlog_prefs.clone(),
+            // the search isn't kept: an old one would make the list look empty next time
+            backlog: BacklogPrefs { search: String::new(), ..self.backlog_prefs.clone() },
         };
         eframe::set_value(storage, "jagt", &saved);
     }
@@ -6082,6 +6436,9 @@ fn folder_tile(ui: &mut Ui, name: &str, count: usize, peek: &[Color32], selected
 
 fn game_tile(ui: &mut Ui, t: &GameTile, cover: Option<egui::TextureId>, boxart: Option<(egui::TextureId, Vec2)>, selected: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(TILE, Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
     let p = ui.painter();
     tile_bg(p, rect, selected, resp.hovered());
     let case = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 46.0), Vec2::new(56.0, 74.0));
@@ -6120,6 +6477,9 @@ fn details_row(
     played: &str,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
     let p = ui.painter();
     let bg = if selected {
         INDIGO
@@ -6541,6 +6901,53 @@ fn find_line(lines: &[String], section: &str, text: &str, anchor: &str) -> Optio
         }
     }
     needles.iter().find_map(|n| lower.iter().position(|l| l.contains(n.as_str())))
+}
+
+/// "Played 1 h 20 min · ticked 3: A, B, C" for the session log (ticks newest first).
+fn session_summary(secs: u64, ticks: &[model::Tick]) -> String {
+    let mut text = format!("Played {}", model::fmt_duration(secs));
+    if !ticks.is_empty() {
+        let names: Vec<&str> = ticks.iter().rev().take(8).map(|t| t.text.as_str()).collect();
+        text.push_str(&format!(" \u{b7} ticked {}: {}", ticks.len(), names.join(", ")));
+        if ticks.len() > 8 {
+            text.push_str(&format!(" and {} more", ticks.len() - 8));
+        }
+    }
+    text
+}
+
+/// Web searches for guides to a game: (label, what it finds, link).
+fn guide_searches(title: &str, platform: &str) -> Vec<(&'static str, &'static str, String)> {
+    // "(Remake)" and the like only get in the way of a search
+    let t: String = title.split(" (").next().unwrap_or(title).trim().to_string();
+    let ddg = |q: String| format!("https://duckduckgo.com/?q={}", links::percent_encode(&q));
+    let p = platform_name(platform);
+    vec![
+        ("Walkthrough / 100% guide", "full walkthroughs that cover everything", ddg(format!("{t} walkthrough 100% guide"))),
+        ("Trophy guide (PowerPyx)", "trophy & achievement roadmaps", ddg(format!("site:powerpyx.com {t}"))),
+        ("RPG Site / Respec", "RPG guides with checklists", ddg(format!("site:rpgsite.net {t} guide"))),
+        ("GameFAQs", "text walkthroughs and FAQs", ddg(format!("site:gamefaqs.gamespot.com {t} {p} guide"))),
+        ("Neoseeker", "walkthroughs and wikis", ddg(format!("site:neoseeker.com {t} walkthrough"))),
+        ("Fandom wiki", "the game's wiki", ddg(format!("{t} wiki fandom"))),
+        ("Missables", "things you can miss for good", ddg(format!("{t} missable items trophies guide"))),
+        ("Collectibles map", "maps of every collectible", ddg(format!("{t} all collectibles locations map"))),
+        ("Checklist spreadsheet", "Google Sheets 100% checklists", ddg(format!("{t} 100% checklist spreadsheet"))),
+        ("YouTube walkthrough", "video walkthroughs", format!("https://www.youtube.com/results?search_query={}", links::percent_encode(&format!("{t} walkthrough")))),
+        ("PSNProfiles", "trophy lists and guides", format!("https://psnprofiles.com/search/games?q={}", links::percent_encode(&t))),
+        ("HowLongToBeat", "how long it takes (for Length)", ddg(format!("site:howlongtobeat.com {t}"))),
+    ]
+}
+
+/// The Find guides menu: each item opens a search in the browser.
+fn find_guides_menu(ui: &mut Ui, title: &str, platform: &str) {
+    ui.label(RichText::new("Opens a search in your browser. Copy a guide's link, then Ctrl+V in JAGT to add it.").small().color(DIM));
+    ui.separator();
+    for (label, what, url) in guide_searches(title, platform) {
+        if ui.button(label).on_hover_text(what).clicked() {
+            let _ = open::that_detached(&url);
+            ui.close_menu();
+        }
+    }
 }
 
 /// Whether a game in the library is this platform game: same app / title id, or the same name.
@@ -7783,6 +8190,166 @@ mod tests {
         assert_eq!(app.apply_import(Source::Steam), 1);
         let g = app.lib.games.iter().find(|g| g.title == "Brand New Game").unwrap();
         assert_eq!((g.status, g.steam_app.as_str(), g.platform.as_str()), (Status::Backlog, "10", "PC (Steam)"));
+        assert!(g.imported, "imported games don't count as added in the stats");
+    }
+
+    /// Where each piece of text was drawn.
+    fn drawn_rects(app: &mut App, ctx: &egui::Context, size: Vec2) -> Vec<(String, Rect)> {
+        fn walk(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, out)),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
+        let out = ctx.run(input, |ctx| app.frame(ctx));
+        let mut v = Vec::new();
+        for c in &out.shapes {
+            walk(&c.shape, &mut v);
+        }
+        v
+    }
+
+    #[test]
+    fn header_buttons_never_cover_the_icons() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let buttons = ["+ Add game", "Find", "Add files", "Add folder", "Settings", "Undo", "Redo", "Online: off"];
+        let icons = ["Playing", "Paused", "Completed", "Dropped", "Explorer", "Backlog", "Trophies", "Missables", "Show"];
+        for w in [900.0, 1100.0, 1280.0, 1500.0, 1700.0, 1920.0, 2560.0] {
+            let size = Vec2::new(w, 900.0);
+            for _ in 0..3 {
+                run(&mut app, &ctx, size, vec![]);
+            }
+            let rects = drawn_rects(&mut app, &ctx, size);
+            // header texts only (the top 150 px)
+            let find = |name: &str| rects.iter().find(|(t, r)| t == name && r.top() < 150.0).map(|(_, r)| *r);
+            for b in buttons {
+                let br = find(b).unwrap_or_else(|| panic!("{b} not drawn at {w}"));
+                assert!(br.right() <= w + 0.5, "{b} runs off the window at {w}");
+                for i in icons {
+                    if let Some(ir) = find(i) {
+                        assert!(!br.intersects(ir), "{b} covers {i} at {w} px");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explorer_asks_for_box_art_only_on_screen() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        big_backlog(&mut app, 400);
+        for g in &mut app.lib.games {
+            g.platform = "PC (Steam)".into();
+        }
+        app.explorer_open = true;
+        app.ex_path = vec!["PC".into()];
+        let size = Vec2::new(1500.0, 900.0);
+        run(&mut app, &ctx, size, vec![]);
+        run(&mut app, &ctx, size, vec![]);
+        let asked = app.covers.len();
+        assert!(asked > 0 && asked < 80, "{asked} covers asked for");
+    }
+
+    #[test]
+    fn edited_games_that_no_longer_match_are_flagged() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        with_backlog(&mut app);
+        app.backlog_open = true;
+        app.backlog_tab = BacklogTab::Games;
+        let size = Vec2::new(1500.0, 900.0);
+        run(&mut app, &ctx, size, vec![]);
+        app.lib.game_mut(20).unwrap().status = Status::Playing;
+        let text = drawn_text(&mut app, &ctx, size);
+        assert!(text.contains("Okami HD"), "held still");
+        assert!(text.contains("1 no longer match"));
+    }
+
+    #[test]
+    fn away_from_the_pc_asks_before_counting() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let t0 = model::now() - 4 * 3600;
+        app.lib.games[0].session_start = Some(t0);
+        // playing at the PC, then 2 h with no input, then back
+        app.note_idle(10, t0 + 600);
+        assert!(app.away_since.is_none());
+        app.note_idle(20 * 60, t0 + 3600);
+        assert_eq!(app.away_since, Some(t0 + 3600 - 20 * 60));
+        app.note_idle(2 * 3600, t0 + 3 * 3600);
+        assert!(app.away_prompt.is_none(), "still away");
+        app.note_idle(3, t0 + 3 * 3600 + 3);
+        let (gid, since, back) = app.away_prompt.expect("asks on return");
+        assert_eq!((gid, since, back), (1, t0 + 2400, t0 + 3 * 3600));
+        run(&mut app, &ctx, Vec2::new(1400.0, 850.0), vec![]); // a new window sizes itself first
+        assert!(drawn_text(&mut app, &ctx, Vec2::new(1400.0, 850.0)).contains("Were you playing?"));
+        // "I stopped then": the session ends when the input stopped
+        app.stop_playing_at(1, since);
+        assert_eq!(app.lib.games[0].play_secs, 2400);
+    }
+
+    #[test]
+    fn sessions_log_what_was_ticked_and_history_lists_it() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let size = Vec2::new(1400.0, 850.0);
+        app.start_playing(1);
+        app.lib.games[0].session_start = Some(model::now() - 1800);
+        // tick two items the way the UI does, then let autosave date them
+        let a = app.tick_next().unwrap();
+        run(&mut app, &ctx, size, vec![egui::Event::Text(String::new())]);
+        let b = app.tick_next().unwrap();
+        run(&mut app, &ctx, size, vec![egui::Event::Text(String::new())]);
+        assert!(app.lib.games[0].guides[0].steps.iter().filter(|s| s.done_at.is_some()).count() == 2);
+        app.stop_playing(1);
+        let log = &app.lib.games[0].log.last().unwrap().text;
+        assert!(log.starts_with("Played 30 min") && log.contains("ticked 2") && log.contains(&a) && log.contains(&b), "{log}");
+        // the history lists them, and can untick one
+        app.history_window = Some(1);
+        run(&mut app, &ctx, size, vec![]); // a new window sizes itself first
+        let text = drawn_text(&mut app, &ctx, size);
+        assert!(text.contains("Tick history") && text.contains("2 items ticked") && text.contains(&b));
+        // the hotkey's untick finds its item even after the list moved
+        app.lib.games[0].guides[0].steps.insert(0, Step::task("new first item"));
+        app.untick_last();
+        assert!(app.lib.games[0].guides[0].steps.iter().any(|s| s.text == b && !s.done), "unticked by name");
+    }
+
+    #[test]
+    fn recap_after_a_break() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let size = Vec2::new(1400.0, 1000.0);
+        app.lib.games[0].last_played = Some(model::now() - 9 * 86_400);
+        app.lib.games[0].resume_note = "Heading to the swamp".into();
+        app.lib.games[0].guides[0].steps[3].done_at = Some(model::now() - 9 * 86_400);
+        let text = drawn_text(&mut app, &ctx, size);
+        assert!(text.contains("Previously on"));
+        assert!(text.contains("9 days ago"));
+        assert!(text.contains("Where you left off: Heading to the swamp"));
+        assert!(text.contains("Last ticked: Objective 3"));
+        assert!(text.contains("Next: Objective"));
+        app.recap_closed.insert(1);
+        assert!(!drawn_text(&mut app, &ctx, size).contains("Previously on"), "closed");
+        // played recently: no recap
+        app.recap_closed.clear();
+        app.lib.games[0].last_played = Some(model::now() - 3600);
+        assert!(!drawn_text(&mut app, &ctx, size).contains("Previously on"));
+    }
+
+    #[test]
+    fn guide_searches_for_a_game() {
+        let s = guide_searches("The Legend of Zelda: Ocarina of Time (Remake)", "Switch 2");
+        assert!(s.len() >= 10);
+        let (_, _, url) = s.iter().find(|x| x.0.starts_with("Trophy guide")).unwrap();
+        assert!(url.starts_with("https://duckduckgo.com/?q=site%3Apowerpyx.com"), "{url}");
+        assert!(!url.contains("Remake"), "the (Remake) part is dropped");
+        assert!(s.iter().any(|x| x.2.starts_with("https://www.youtube.com/results?search_query=")));
+        assert_eq!(session_summary(65 * 60, &[]), "Played 1 h 5 min");
     }
 
     #[test]

@@ -76,3 +76,35 @@ impl Hotkeys {
         out
     }
 }
+
+/// Seconds since the last keyboard or mouse input anywhere on the PC (Windows). A controller
+/// doesn't count, which is why the app asks rather than stopping the play timer by itself.
+#[cfg(windows)]
+pub fn idle_secs() -> Option<u64> {
+    #[repr(C)]
+    struct LastInputInfo {
+        cb_size: u32,
+        dw_time: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount() -> u32;
+    }
+    let mut info = LastInputInfo { cb_size: std::mem::size_of::<LastInputInfo>() as u32, dw_time: 0 };
+    // SAFETY: plain Win32 calls; `info` is a properly sized LASTINPUTINFO that outlives the call.
+    unsafe {
+        if GetLastInputInfo(&mut info) == 0 {
+            return None;
+        }
+        Some(GetTickCount().wrapping_sub(info.dw_time) as u64 / 1000)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn idle_secs() -> Option<u64> {
+    None
+}
