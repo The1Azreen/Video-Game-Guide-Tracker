@@ -180,7 +180,7 @@ fn named_collectible(line: &str) -> Option<(String, String)> {
 }
 
 /// What a numbered or counted label is: collectibles show as chests, trophies and endings as achievements.
-fn kind_for_label(label: &str) -> StepKind {
+pub(crate) fn kind_for_label(label: &str) -> StepKind {
     let l = label.to_lowercase();
     if ["trophy", "achievement", "ending"].iter().any(|k| l.contains(k)) {
         StepKind::Achievement

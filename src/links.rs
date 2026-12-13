@@ -142,6 +142,32 @@ pub fn is_google_sheet(url: &str) -> bool {
     host(url) == "docs.google.com" && path(url).starts_with("/spreadsheets")
 }
 
+/// The CSV download of a Google Sheet's tab (the one in the link's `gid`), which works for sheets
+/// shared as "anyone with the link" and ones published to the web.
+pub fn sheet_csv_url(url: &str) -> Option<String> {
+    if !is_google_sheet(url) {
+        return None;
+    }
+    let (_, query, frag) = split(url);
+    let gid = params(frag).chain(params(query)).find(|(k, _)| *k == "gid").map(|(_, v)| v.to_string()).filter(|g| g.chars().all(|c| c.is_ascii_digit()));
+    // the sheet's key is case-sensitive: take it from the link as written
+    let start = url.find("/spreadsheets/")?;
+    let p: String = url[start..].split(['?', '#']).next()?.to_string();
+    let mut parts = p.trim_start_matches('/').split('/');
+    let (_, d) = (parts.next(), parts.next());
+    if d != Some("d") {
+        return None;
+    }
+    let id = parts.next()?;
+    if id == "e" {
+        // published to the web: /spreadsheets/d/e/<key>/pubhtml
+        let key = parts.next()?;
+        let g = gid.map(|g| format!("&gid={g}")).unwrap_or_default();
+        return Some(format!("https://docs.google.com/spreadsheets/d/e/{key}/pub?output=csv{g}"));
+    }
+    Some(format!("https://docs.google.com/spreadsheets/d/{id}/export?format=csv&gid={}", gid.unwrap_or_else(|| "0".into())))
+}
+
 pub fn detect_kind(url: &str) -> Kind {
     let h = host(url);
     let p = path(url);
@@ -411,6 +437,10 @@ mod tests {
         assert_eq!(detect_kind("https://www.youtube.com/watch?v=abc"), Kind::Video);
         assert_eq!(detect_kind("https://youtu.be/abc?t=30"), Kind::Video);
         assert_eq!(detect_kind("https://docs.google.com/spreadsheets/d/xyz/edit#gid=0"), Kind::Sheet);
+        assert_eq!(sheet_csv_url("https://docs.google.com/spreadsheets/d/xyz/edit#gid=123&range=A40").as_deref(), Some("https://docs.google.com/spreadsheets/d/xyz/export?format=csv&gid=123"));
+        assert_eq!(sheet_csv_url("https://docs.google.com/spreadsheets/d/xyz/edit?usp=sharing").as_deref(), Some("https://docs.google.com/spreadsheets/d/xyz/export?format=csv&gid=0"));
+        assert_eq!(sheet_csv_url("https://docs.google.com/spreadsheets/d/e/2PACX-abc/pubhtml?gid=7").as_deref(), Some("https://docs.google.com/spreadsheets/d/e/2PACX-abc/pub?output=csv&gid=7"));
+        assert_eq!(sheet_csv_url("https://example.com/sheet"), None);
         assert_eq!(detect_kind("https://www.powerpyx.com/elden-ring-trophy-guide/"), Kind::Trophy);
         assert_eq!(detect_kind("https://psnprofiles.com/guide/123"), Kind::Trophy);
         assert_eq!(detect_kind("https://eldenring.wiki.fextralife.com/Bosses"), Kind::Wiki);

@@ -43,6 +43,16 @@ If you paste a link that already has `&t=95s` or `#range=A40` in it, JAGT keeps 
   (one item per line) works too.
   - **Fetch from guide page** reads the checklist straight from the guide's link (works for Steam
     guides, RPG Site and most text guides; sites that block automated reading still need copy-paste).
+  - **Google Sheets**: a sheet's link fetches the tab in the link as a spreadsheet (the sheet must be
+    shared as "anyone with the link", or use File ▸ Download ▸ CSV and **Open file…**). Cells copied out
+    of any spreadsheet work too. JAGT picks the item, area and done columns, and you can change them;
+    a done column's ticks come along if you ask.
+  - **Replace** keeps your progress: items found again (by name, in the same area first) keep their
+    ticks, notes and images. The window says what will be kept, added and lost before you apply it.
+  - **Guide updates**: **Check for updates** (a guide's … menu, the checklist's … menu, or **Settings ▸
+    Check every guide for updates**) fetches the page again and lists what's new and what's gone,
+    ignoring new comments under it. **Update the checklist** brings the changes in and keeps your ticks.
+    For checklists that weren't made straight from the page, it shows the page's new lines instead.
     For prose walkthroughs, "Use only the page's headings" makes one item per chapter or section.
   - Filter by type or by **Story / Optional**, hide finished items, search, and **Go to next**.
   - **What's left**: what's still to do, area by area. Click an item to tick it, or "Show these" to

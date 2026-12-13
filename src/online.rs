@@ -304,6 +304,9 @@ fn fetch_title(agent: &ureq::Agent, url: &str) -> Option<String> {
 }
 
 fn page_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
+    if let Some(csv) = links::sheet_csv_url(url) {
+        return sheet_text(agent, &csv);
+    }
     let resp = agent.get(url).call().map_err(|e| match e {
         ureq::Error::Status(401 | 403 | 429, _) => {
             "This site blocks automatic reading. Select the guide's text in your browser, copy it, and paste it here instead.".to_string()
@@ -319,6 +322,27 @@ fn page_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
     } else {
         Ok(text)
     }
+}
+
+/// A Google Sheet as CSV. A sheet that isn't shared answers with Google's sign-in page.
+fn sheet_text(agent: &ureq::Agent, csv_url: &str) -> Result<String, String> {
+    const NOT_SHARED: &str = "Google wouldn't hand over that sheet: it isn't shared (or the link is wrong). In Google Sheets use Share \u{25b8} General access \u{25b8} Anyone with the link, or File \u{25b8} Download \u{25b8} CSV and use Open file\u{2026}";
+    let resp = agent.get(csv_url).call().map_err(|e| match e {
+        ureq::Error::Status(401 | 403 | 404, _) => NOT_SHARED.to_string(),
+        ureq::Error::Status(code, _) => format!("Google Sheets answered with error {code}."),
+        other => format!("Couldn't reach Google Sheets: {other}"),
+    })?;
+    let mut buf = Vec::new();
+    resp.into_reader().take(8 << 20).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let head = text.trim_start().get(..200).unwrap_or(text.trim_start()).to_ascii_lowercase();
+    if head.starts_with("<!doctype") || head.starts_with("<html") {
+        return Err(NOT_SHARED.into());
+    }
+    if text.trim().is_empty() {
+        return Err("That sheet tab is empty.".into());
+    }
+    Ok(text)
 }
 
 /// Removes every `<tag ...>...</tag>` block (scripts, styles...).

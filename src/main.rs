@@ -10,6 +10,7 @@ mod icons;
 mod links;
 mod model;
 mod online;
+mod table;
 mod theme;
 
 const USAGE: &str = "\

@@ -61,6 +61,11 @@ rebuild with `cargo build --release` after changes.
   (`--html-to-text` then `--parse-checklist`) and compare counts; it's easy to fix one site and break another.
 - `accounts.rs`: Steam Web API and OpenXBL. Response parsing is unit-tested on sample JSON; the live calls
   need the user's keys. Keys live only in `jagt-data/settings.ron` (gitignored).
+- `table.rs` reads spreadsheets (CSV from `links::sheet_csv_url`, or tab-separated pasted cells) and guesses
+  the item / area / done / number columns. `Guide::import_mode` records how a checklist was read ("text",
+  "headings", `TableMap::encode()`), so update checks read the new page the same way (`read_items`).
+- Re-imports and updates go through `model::merge_steps`, which carries ticks, tick dates, notes and images
+  over by item name (same area first). Update checks compare `model::page_body` (comments cut off).
 - `checklist::is_page_noise` drops bylines, comment dates and ad slots ("Advertisement. Disable by...").
 - Backlog import: `accounts::steam_owned` (GetOwnedGames) and `xbox_owned` (OpenXBL titles). Games already in
   the library are matched by app/title id or name (`same_game`) and never added twice.

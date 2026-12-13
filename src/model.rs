@@ -289,6 +289,112 @@ pub struct Guide {
     /// The last link check found the page gone (404, or the site no longer exists).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dead: bool,
+    /// How the checklist was read from the guide: "text", "headings", or a spreadsheet's columns
+    /// ("table:..."), so an update is read the same way. Empty = made some other way.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub import_mode: String,
+}
+
+/// What a re-import did to a checklist.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MergeReport {
+    /// Items found again (their ticks, notes and images kept).
+    pub kept: usize,
+    /// Of those, how many were ticked.
+    pub kept_ticked: usize,
+    /// New items.
+    pub added: Vec<String>,
+    /// Items no longer in the guide, and whether each was ticked.
+    pub gone: Vec<(String, bool)>,
+}
+
+impl MergeReport {
+    pub fn summary(&self) -> String {
+        let mut parts = vec![format!("{} items kept ({} ticked)", self.kept, self.kept_ticked)];
+        if !self.added.is_empty() {
+            parts.push(format!("{} new", self.added.len()));
+        }
+        if !self.gone.is_empty() {
+            let ticked = self.gone.iter().filter(|g| g.1).count();
+            parts.push(if ticked > 0 { format!("{} no longer in the guide ({ticked} of them ticked)", self.gone.len()) } else { format!("{} no longer in the guide", self.gone.len()) });
+        }
+        parts.join(" \u{b7} ")
+    }
+
+    /// The share of the old items that were found again.
+    pub fn match_rate(&self) -> f32 {
+        let old = self.kept + self.gone.len();
+        if old == 0 { 1.0 } else { self.kept as f32 / old as f32 }
+    }
+}
+
+/// For matching items across imports: lower case, letters and digits, single spaces.
+fn item_key(s: &str) -> String {
+    let l: String = s.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    l.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A fresh import of a checklist, with what you'd done carried over from the old one: items are
+/// matched by name (in the same area first, so two "Chest 1"s stay apart), and keep their tick,
+/// tick date, missed mark, note, image and rarity. The new list's order and wording win.
+pub fn merge_steps(old: &[Step], new: Vec<Step>) -> (Vec<Step>, MergeReport) {
+    let mut used = vec![false; old.len()];
+    let mut report = MergeReport::default();
+    let keys: Vec<(String, String)> = old.iter().map(|s| (item_key(&s.text), item_key(&s.section))).collect();
+    let mut out = Vec::with_capacity(new.len());
+    for mut s in new {
+        let (k, sec) = (item_key(&s.text), item_key(&s.section));
+        let hit = (0..old.len())
+            .find(|&i| !used[i] && keys[i].0 == k && keys[i].1 == sec)
+            .or_else(|| (0..old.len()).find(|&i| !used[i] && keys[i].0 == k));
+        match hit {
+            Some(i) => {
+                used[i] = true;
+                let o = &old[i];
+                s.done = o.done;
+                s.done_at = o.done_at;
+                s.missed = o.missed;
+                if s.note.is_empty() {
+                    s.note = o.note.clone();
+                }
+                if s.image.is_empty() {
+                    s.image = o.image.clone();
+                }
+                s.rarity = s.rarity.or(o.rarity);
+                report.kept += 1;
+                report.kept_ticked += o.done as usize;
+            }
+            None => report.added.push(s.text.clone()),
+        }
+        out.push(s);
+    }
+    report.gone = old.iter().zip(&used).filter(|(_, u)| !**u).map(|(s, _)| (s.text.clone(), s.done)).collect();
+    (out, report)
+}
+
+/// A page's text without its comments section (new comments aren't a guide update) or ad slots.
+pub fn page_body(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for l in text.lines() {
+        let t = l.trim();
+        if matches!(t, "Leave a comment:" | "Leave a comment" | "## Comments" | "## Leave a Reply" | "## Leave a Comment" | "Leave a Reply" | "Comments") || t.starts_with("## Comments (") {
+            break;
+        }
+        if t == "Advertisement" || t.starts_with("Advertisement. ") {
+            continue;
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+/// Lines in `new` that aren't in `old` (ignoring blank lines and spacing): what changed on a page.
+pub fn new_lines(old: &str, new: &str) -> Vec<String> {
+    let norm = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+    let before: HashSet<String> = old.lines().map(norm).collect();
+    let mut seen = HashSet::new();
+    new.lines().map(norm).filter(|l| !l.is_empty() && !before.contains(l) && seen.insert(l.clone())).collect()
 }
 
 impl Guide {
@@ -1178,6 +1284,35 @@ mod tests {
         assert_eq!(stats.iter().map(|s| s.month.as_str()).collect::<Vec<_>>(), ["2026-09", "2026-10", "2026-11"]);
         assert_eq!((stats[0].added, stats[2].added, stats[2].finished), (1, 2, 1));
         assert_eq!(lib.backlog(false).len(), 2);
+    }
+
+    #[test]
+    fn re_import_keeps_ticks() {
+        let mut old = vec![
+            Step { section: "Deku Tree".into(), done: true, done_at: Some(5), note: "tricky".into(), ..Step::task("Chest 1") },
+            Step { section: "Dodongo".into(), ..Step::task("Chest 1") },
+            Step { section: "Dodongo".into(), done: true, ..Step::task("Gold Skulltula #77") },
+            Step { done: true, ..Step::task("Old Item") },
+        ];
+        old[1].missed = true;
+        let new = vec![
+            Step { section: "Dodongo".into(), ..Step::task("Chest 1") },
+            Step { section: "Deku Tree".into(), ..Step::task("Chest 1.") },
+            Step { section: "Dodongo".into(), ..Step::task("Gold Skulltula #77") },
+            Step { section: "Dodongo".into(), ..Step::task("Brand new") },
+        ];
+        let (m, r) = merge_steps(&old, new);
+        assert!(!m[0].done && m[0].missed, "the Dodongo chest keeps its own state");
+        assert!(m[1].done && m[1].done_at == Some(5) && m[1].note == "tricky", "the Deku chest (punctuation ignored)");
+        assert!(m[2].done);
+        assert!(!m[3].done);
+        assert_eq!((r.kept, r.kept_ticked), (3, 2));
+        assert_eq!(r.added, vec!["Brand new".to_string()]);
+        assert_eq!(r.gone, vec![("Old Item".to_string(), true)]);
+        assert_eq!(r.summary(), "3 items kept (2 ticked) \u{b7} 1 new \u{b7} 1 no longer in the guide (1 of them ticked)");
+        assert_eq!(new_lines("a\n  b  c\n", "a\nb c\nd\n\nd"), vec!["d".to_string()]);
+        let page = "Intro\nAdvertisement. Disable by signing up\nStep 1\nLeave a comment:\nGreat guide!\n";
+        assert_eq!(page_body(page), "Intro\nStep 1\n");
     }
 
     #[test]
